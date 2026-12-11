@@ -11,8 +11,7 @@ extern "C" {
 
 enum {
     DOCK_SESSIONS_MAX_SOURCES = CONFIG_BT_NIMBLE_MAX_CONNECTIONS,
-    DOCK_SESSIONS_ROWS_PER_SOURCE = 32,
-    DOCK_SESSIONS_MAX_ROWS = DOCK_SESSIONS_ROWS_PER_SOURCE * DOCK_SESSIONS_MAX_SOURCES,
+    DOCK_SESSIONS_MAX_ROWS = 32 * DOCK_SESSIONS_MAX_SOURCES,
     DOCK_SESSION_TITLE_BYTES = 96,
     DOCK_THREAD_ID_BYTES = 16,
 };
@@ -21,11 +20,13 @@ typedef enum { THREAD_IDLE, THREAD_ACTIVE, THREAD_ERROR } dock_thread_status_t;
 typedef enum { THREAD_READ_UNKNOWN, THREAD_READ, THREAD_UNREAD } dock_thread_read_t;
 
 typedef struct {
+    uint64_t updated_at;
     uint32_t source_id;
     char title[DOCK_SESSION_TITLE_BYTES + 1];
     uint8_t thread_id[DOCK_THREAD_ID_BYTES];
     uint8_t status;
     uint8_t read_state;
+    uint8_t source_order;
 } dock_session_row_t;
 
 typedef struct {

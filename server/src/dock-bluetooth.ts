@@ -102,7 +102,8 @@ export function createDockBluetooth(onChange: (state: DockBluetoothState) => voi
         snapshot === snapshotSent) return;
     snapshotSent = snapshot;
     connection.write(JSON.stringify({ snapshot: snapshot.snapshot.toString("base64"),
-      locateSnapshot: snapshot.locateSnapshot.toString("base64") }) + "\n");
+      locateSnapshot: snapshot.locateSnapshot.toString("base64"),
+      datedSnapshot: snapshot.datedSnapshot.toString("base64") }) + "\n");
   }
 
   function sendUpdates(): void {
@@ -187,7 +188,8 @@ export function createDockBluetooth(onChange: (state: DockBluetoothState) => voi
   return {
     getState: () => state,
     setSessions(data: DockSessionsSnapshots) {
-      if (snapshot?.snapshot.equals(data.snapshot) && snapshot.locateSnapshot.equals(data.locateSnapshot)) return;
+      if (snapshot?.snapshot.equals(data.snapshot) && snapshot.locateSnapshot.equals(data.locateSnapshot) &&
+          snapshot.datedSnapshot.equals(data.datedSnapshot)) return;
       snapshot = data;
       sendSnapshot();
     },

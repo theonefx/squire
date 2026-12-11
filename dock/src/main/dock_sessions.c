@@ -1,5 +1,6 @@
 #include "dock_sessions.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -12,8 +13,11 @@ enum {
     SNAPSHOT_HEADER_BYTES = 5,
     LEGACY_ROW_HEADER_BYTES = 8,
     LOCATE_ROW_HEADER_BYTES = 3 + DOCK_THREAD_ID_BYTES,
+    DATED_ROW_HEADER_BYTES = LOCATE_ROW_HEADER_BYTES + 8,
+    LEGACY_MAX_ROWS = 32,
+    DATED_MAX_ROWS = UINT8_MAX,
     SNAPSHOT_MAX_BYTES = SNAPSHOT_HEADER_BYTES +
-                         DOCK_SESSIONS_ROWS_PER_SOURCE * (LOCATE_ROW_HEADER_BYTES + DOCK_SESSION_TITLE_BYTES),
+                         DATED_MAX_ROWS * (DATED_ROW_HEADER_BYTES + DOCK_SESSION_TITLE_BYTES),
     SNAPSHOT_TIMEOUT_US = 10000000,
 };
 
@@ -21,7 +25,7 @@ typedef struct {
     uint16_t total;
     uint16_t unread;
     uint8_t row_count;
-    dock_session_row_t rows[DOCK_SESSIONS_ROWS_PER_SOURCE];
+    dock_session_row_t rows[DATED_MAX_ROWS];
 } server_snapshot_t;
 
 typedef struct {
@@ -39,6 +43,7 @@ typedef struct {
 static struct {
     session_source_t sources[DOCK_SESSIONS_MAX_SOURCES];
     server_snapshot_t parsed;
+    const dock_session_row_t *candidates[DOCK_SESSIONS_MAX_SOURCES * DATED_MAX_ROWS];
     dock_sessions_state_t views[2];
     dock_session_focus_t focus[DOCK_SESSIONS_MAX_SOURCES];
 } *storage;
@@ -81,6 +86,13 @@ static uint16_t read_u16(const uint8_t *bytes)
     return bytes[0] | (uint16_t)bytes[1] << 8;
 }
 
+static uint64_t read_u64(const uint8_t *bytes)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= (uint64_t)bytes[i] << (8 * i);
+    return value;
+}
+
 static bool parse_snapshot(const session_source_t *source, size_t length)
 {
     const uint8_t *bytes = source->pending;
@@ -89,10 +101,11 @@ static bool parse_snapshot(const session_source_t *source, size_t length)
     parsed->unread = read_u16(bytes + 2);
     parsed->row_count = bytes[4];
     if (parsed->unread > parsed->total || parsed->row_count > parsed->total ||
-        parsed->row_count > DOCK_SESSIONS_ROWS_PER_SOURCE) return false;
+        (source->pending_version < 3 && parsed->row_count > LEGACY_MAX_ROWS)) return false;
 
     size_t offset = SNAPSHOT_HEADER_BYTES;
-    size_t header = source->pending_version == 2 ? LOCATE_ROW_HEADER_BYTES : LEGACY_ROW_HEADER_BYTES;
+    const size_t header_sizes[] = {LEGACY_ROW_HEADER_BYTES, LOCATE_ROW_HEADER_BYTES, DATED_ROW_HEADER_BYTES};
+    size_t header = header_sizes[source->pending_version - 1];
     for (unsigned i = 0; i < parsed->row_count; ++i) {
         if (length - offset < header) return false;
         const uint8_t *row = bytes + offset;
@@ -104,9 +117,11 @@ static bool parse_snapshot(const session_source_t *source, size_t length)
 
         dock_session_row_t *out = &parsed->rows[i];
         out->source_id = source->id;
+        out->source_order = i;
+        out->updated_at = source->pending_version == 3 ? read_u64(row + LOCATE_ROW_HEADER_BYTES) : 0;
         out->status = row[0];
         out->read_state = row[1];
-        if (source->pending_version == 2) memcpy(out->thread_id, row + 3, sizeof(out->thread_id));
+        if (source->pending_version >= 2) memcpy(out->thread_id, row + 3, sizeof(out->thread_id));
         else memset(out->thread_id, 0, sizeof(out->thread_id));
         memcpy(out->title, row + header, title_length);
         out->title[title_length] = '\0';
@@ -121,18 +136,32 @@ static uint16_t add_count(uint16_t previous, uint16_t next)
     return total > UINT16_MAX ? UINT16_MAX : total;
 }
 
+static int compare_sessions(const void *left, const void *right)
+{
+    const dock_session_row_t *a = *(const dock_session_row_t *const *)left;
+    const dock_session_row_t *b = *(const dock_session_row_t *const *)right;
+    int unread_order = (b->read_state == THREAD_UNREAD) - (a->read_state == THREAD_UNREAD);
+    if (unread_order) return unread_order;
+    if (a->updated_at != b->updated_at) return a->updated_at > b->updated_at ? -1 : 1;
+    if (a->source_id != b->source_id) return a->source_id < b->source_id ? -1 : 1;
+    return (int)a->source_order - b->source_order;
+}
+
 static void publish_sessions(void)
 {
     scratch->total = 0;
     scratch->unread = 0;
     scratch->source_count = 0;
-    scratch->row_count = 0;
+    size_t candidate_count = 0;
     for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
         const session_source_t *source = &storage->sources[i];
         if (!source->has_snapshot) continue;
         ++scratch->source_count;
         scratch->total = add_count(scratch->total, source->snapshot.total);
         scratch->unread = add_count(scratch->unread, source->snapshot.unread);
+        for (unsigned row = 0; row < source->snapshot.row_count; ++row) {
+            storage->candidates[candidate_count++] = &source->snapshot.rows[row];
+        }
     }
 
     if (!scratch->source_count) {
@@ -146,18 +175,10 @@ static void publish_sessions(void)
         return;
     }
 
-    // 快照只有各自的排序。先合并未读，再按各服务器的行序交错取出。
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        for (unsigned row = 0; row < DOCK_SESSIONS_ROWS_PER_SOURCE; ++row) {
-            for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
-                const session_source_t *source = &storage->sources[i];
-                if (!source->has_snapshot || row >= source->snapshot.row_count) continue;
-                const dock_session_row_t *item = &source->snapshot.rows[row];
-                if ((item->read_state == THREAD_UNREAD) == (pass == 0)) {
-                    scratch->rows[scratch->row_count++] = *item;
-                }
-            }
-        }
+    qsort(storage->candidates, candidate_count, sizeof(storage->candidates[0]), compare_sessions);
+    scratch->row_count = candidate_count > DOCK_SESSIONS_MAX_ROWS ? DOCK_SESSIONS_MAX_ROWS : candidate_count;
+    for (unsigned row = 0; row < scratch->row_count; ++row) {
+        scratch->rows[row] = *storage->candidates[row];
     }
 
     scratch->received = true;
@@ -177,7 +198,7 @@ int dock_sessions_write(uint16_t handle, const uint8_t *packet, size_t length)
     int64_t now = esp_timer_get_time();
 
     if (packet[0] == 1) {
-        if (length != 4 || (packet[1] != 1 && packet[1] != 2)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        if (length != 4 || packet[1] < 1 || packet[1] > 3) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
         uint16_t size = read_u16(packet + 2);
         if (size < SNAPSHOT_HEADER_BYTES || size > SNAPSHOT_MAX_BYTES) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         session_source_t *source = find_source(handle, true);
@@ -210,8 +231,9 @@ int dock_sessions_write(uint16_t handle, const uint8_t *packet, size_t length)
     source->snapshot = storage->parsed;
     source->has_snapshot = true;
     publish_sessions();
-    ESP_LOGI("dock_sessions", "Combined session snapshot: %u server(s), %u sessions, %u unread",
-             (unsigned)published->source_count, (unsigned)published->total, (unsigned)published->unread);
+    ESP_LOGI("dock_sessions", "Snapshot v%u applied: %u server(s), %u sessions, %u unread",
+             (unsigned)source->pending_version, (unsigned)published->source_count,
+             (unsigned)published->total, (unsigned)published->unread);
     return 0;
 }
 

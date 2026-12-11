@@ -39,7 +39,7 @@ codexEvents.on("thread-updated", (event) => {
   publish("thread-updated", event);
   dockSnapshotTimer ??= setTimeout(() => {
     dockSnapshotTimer = undefined;
-    dockBluetooth.setSessions(encodeDockSessions(codexEvents.listThreads()));
+    dockBluetooth.setSessions(encodeDockSessions(codexEvents.snapshotThreads()));
   }, 75);
 });
 
@@ -136,7 +136,7 @@ server.listen(port, host, () => {
     console.log(`Squire Server listening on http://${host}:${address.port}`);
   }
 
-  dockBluetooth.setSessions(encodeDockSessions(codexEvents.listThreads()));
+  dockBluetooth.setSessions(encodeDockSessions(codexEvents.snapshotThreads()));
   dockBluetooth.start();
   let readingFocus = false;
   const focusTimer = setInterval(() => {

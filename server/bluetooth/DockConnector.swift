@@ -9,6 +9,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private let serviceID = CBUUID(string: "82B30452-1206-4E2B-9CE5-83CBF4A320F3")
     private let nameID = CBUUID(string: "C41539DC-28EA-4C19-A87F-51DEBB82451E")
     private let sessionsID = CBUUID(string: "4B6C853C-DA0A-42C4-8209-92039F57D276")
+    private let datedSessionsID = CBUUID(string: "A09B35B6-7884-4B6B-9BC2-B7C4FCFF172B")
     private let locateID = CBUUID(string: "5D4EECDB-FC13-4F7D-93AB-4360C3B30962")
     private let focusID = CBUUID(string: "ED3AA5EA-F8DA-4D2D-8CC7-FEC64DF652D6")
     private let name: Data
@@ -17,6 +18,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private var dock: CBPeripheral?
     private var central: CBCentralManager!
     private var sessionsCharacteristic: CBCharacteristic?
+    private var datedSessionsCharacteristic: CBCharacteristic?
     private var locateCharacteristic: CBCharacteristic?
     private var focusCharacteristic: CBCharacteristic?
     private var latestFocus: Data?
@@ -24,10 +26,16 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private var pendingFocus: Data?
     private var locateRequest: (id: String, bytes: Data)?
     private var authenticated = false
+    private var waitingForLocateSubscription = false
     private var latestSessions: Data?
     private var latestLocateSessions: Data?
-    private var sentSessions: Data?
-    private var transfer: (snapshot: Data, offset: Int)?
+    private var latestDatedSessions: Data?
+    private struct SessionSnapshot: Equatable {
+        let version: UInt8
+        let bytes: Data
+    }
+    private var sentSessions: SessionSnapshot?
+    private var transfer: (snapshot: SessionSnapshot, offset: Int)?
 
     init(name: Data, onStatus: @escaping (DockBluetoothStatus, String) -> Void,
          onLocate: @escaping (String) -> Void) {
@@ -92,7 +100,9 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         onStatus(.scanning, reason + "Disconnected. Scanning again in 3 seconds.")
         dock = nil
         authenticated = false
+        waitingForLocateSubscription = false
         sessionsCharacteristic = nil
+        datedSessionsCharacteristic = nil
         locateCharacteristic = nil
         focusCharacteristic = nil
         sentFocus = nil
@@ -108,7 +118,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
             fail("Could not discover the dock service", peripheral: peripheral, error: error)
             return
         }
-        peripheral.discoverCharacteristics([nameID, sessionsID, locateID, focusID], for: service)
+        peripheral.discoverCharacteristics([nameID, sessionsID, datedSessionsID, locateID, focusID], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -117,6 +127,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
             return
         }
         sessionsCharacteristic = service.characteristics?.first(where: { $0.uuid == sessionsID })
+        datedSessionsCharacteristic = service.characteristics?.first(where: { $0.uuid == datedSessionsID })
         locateCharacteristic = service.characteristics?.first(where: { $0.uuid == locateID })
         focusCharacteristic = service.characteristics?.first(where: { $0.uuid == focusID })
         peripheral.writeValue(name, for: nameCharacteristic, type: .withResponse)
@@ -135,7 +146,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
             }
             return
         }
-        if characteristic.uuid == sessionsID {
+        if characteristic.uuid == sessionsID || characteristic.uuid == datedSessionsID {
             if let error {
                 transfer = nil
                 onStatus(.connected, "Session delivery failed: \(error.localizedDescription)")
@@ -153,14 +164,19 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         }
         authenticated = true
         onStatus(.connected, "Connected to Squire Dock. Keep this app open to maintain the connection.")
-        if let locateCharacteristic { peripheral.setNotifyValue(true, for: locateCharacteristic) }
+        if let locateCharacteristic {
+            waitingForLocateSubscription = true
+            peripheral.setNotifyValue(true, for: locateCharacteristic)
+        }
         sendSessions()
         sendFocus()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
-        if peripheral == dock && characteristic.uuid == locateID && error == nil { sendSessions() }
+        guard peripheral == dock, characteristic.uuid == locateID else { return }
+        waitingForLocateSubscription = false
+        sendSessions()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -192,25 +208,38 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         dock.writeValue(latestFocus, for: focusCharacteristic, type: .withResponse)
     }
 
-    func setSessions(_ snapshot: Data, locating: Data?) {
+    func setSessions(_ snapshot: Data, locating: Data?, dated: Data?) {
         guard (5...3333).contains(snapshot.count) else { return }
         latestSessions = snapshot
         latestLocateSessions = locating.flatMap { (5...3685).contains($0.count) ? $0 : nil }
+        latestDatedSessions = dated.flatMap { (5...(5 + 255 * (27 + 96))).contains($0.count) ? $0 : nil }
         sendSessions()
     }
 
     private func sendSessions() {
-        let locating = locateCharacteristic?.isNotifying == true ? latestLocateSessions : nil
-        guard authenticated, transfer == nil, let dock, let sessionsCharacteristic,
-              let snapshot = locating ?? latestSessions, snapshot != sentSessions else { return }
+        guard authenticated, !waitingForLocateSubscription, transfer == nil, let dock, let latestSessions else { return }
+        var snapshot = SessionSnapshot(version: 1, bytes: latestSessions)
+        if locateCharacteristic?.isNotifying == true {
+            if datedSessionsCharacteristic != nil, let latestDatedSessions {
+                snapshot = SessionSnapshot(version: 3, bytes: latestDatedSessions)
+            } else if let latestLocateSessions {
+                snapshot = SessionSnapshot(version: 2, bytes: latestLocateSessions)
+            }
+        }
+        let characteristic = snapshot.version == 3 ? datedSessionsCharacteristic : sessionsCharacteristic
+        guard let characteristic, snapshot != sentSessions else { return }
         transfer = (snapshot, 0)
-        let start = Data([1, locating == nil ? 1 : 2, UInt8(snapshot.count & 0xff), UInt8(snapshot.count >> 8)])
-        dock.writeValue(start, for: sessionsCharacteristic, type: .withResponse)
+        let size = snapshot.bytes.count
+        let start = Data([1, snapshot.version, UInt8(size & 0xff), UInt8(size >> 8)])
+        dock.writeValue(start, for: characteristic, type: .withResponse)
     }
 
     private func sendSessionChunk() {
-        guard let dock, let sessionsCharacteristic, let current = transfer else { return }
-        if current.offset == current.snapshot.count {
+        guard let dock, let current = transfer else { return }
+        let target = current.snapshot.version == 3 ? datedSessionsCharacteristic : sessionsCharacteristic
+        guard let target else { return }
+        let bytes = current.snapshot.bytes
+        if current.offset == bytes.count {
             sentSessions = current.snapshot
             transfer = nil
             onStatus(.connected, "Session snapshot delivered.")
@@ -218,11 +247,11 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
             return
         }
         let limit = max(1, min(244, dock.maximumWriteValueLength(for: .withoutResponse)) - 1)
-        let end = min(current.offset + limit, current.snapshot.count)
+        let end = min(current.offset + limit, bytes.count)
         var packet = Data([2])
-        packet.append(current.snapshot[current.offset..<end])
+        packet.append(bytes[current.offset..<end])
         transfer?.offset = end
-        dock.writeValue(packet, for: sessionsCharacteristic, type: .withResponse)
+        dock.writeValue(packet, for: target, type: .withResponse)
     }
 
     private func fail(_ message: String, peripheral: CBPeripheral, error: Error?) {

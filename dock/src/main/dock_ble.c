@@ -28,6 +28,9 @@ static const ble_uuid128_t name_uuid = BLE_UUID128_INIT(
 static const ble_uuid128_t sessions_uuid = BLE_UUID128_INIT(
     0x76, 0xd2, 0x57, 0x9f, 0x03, 0x92, 0x09, 0x82,
     0xc4, 0x42, 0x0a, 0xda, 0x3c, 0x85, 0x6c, 0x4b);
+static const ble_uuid128_t dated_sessions_uuid = BLE_UUID128_INIT(
+    0x2b, 0x17, 0xff, 0xfc, 0xc4, 0xb7, 0xc2, 0x9b,
+    0x6b, 0x4b, 0x84, 0x78, 0xb6, 0x35, 0x9b, 0xa0);
 static const ble_uuid128_t locate_uuid = BLE_UUID128_INIT(
     0x62, 0x09, 0xb3, 0xc3, 0x60, 0x43, 0xab, 0x93,
     0x7d, 0x4f, 0x13, 0xfc, 0xdb, 0xec, 0x4e, 0x5d);
@@ -608,6 +611,12 @@ static const struct ble_gatt_svc_def services[] = {
             {
                 .uuid = &focus_uuid.u,
                 .access_cb = access_focus,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN,
+                .min_key_size = 16,
+            },
+            {
+                .uuid = &dated_sessions_uuid.u,
+                .access_cb = access_sessions,
                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN,
                 .min_key_size = 16,
             },

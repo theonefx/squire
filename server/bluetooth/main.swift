@@ -57,7 +57,8 @@ channel.readabilityHandler = { handle in
             if let update = try? JSONDecoder().decode([String: String].self, from: line) {
                 if let text = update["snapshot"], let snapshot = Data(base64Encoded: text) {
                     let locating = update["locateSnapshot"].flatMap { Data(base64Encoded: $0) }
-                    connector.setSessions(snapshot, locating: locating)
+                    let dated = update["datedSnapshot"].flatMap { Data(base64Encoded: $0) }
+                    connector.setSessions(snapshot, locating: locating, dated: dated)
                 } else if let id = update["locate"], let rawResult = update["result"], let result = UInt8(rawResult) {
                     connector.setLocateResult(id: id, result: result)
                 } else if let encoded = update["focus"], let focus = Data(base64Encoded: encoded) {
@@ -66,7 +67,7 @@ channel.readabilityHandler = { handle in
             }
             received.removeSubrange(...newline)
         }
-        if received.count > 16384 { exit(1) }
+        if received.count > 64 * 1024 { exit(1) }
     }
 }
 RunLoop.main.run()

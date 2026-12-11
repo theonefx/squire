@@ -62,7 +62,11 @@ export class CodexEvents extends EventEmitter<{
   private liveStatuses = new Set<string>();
 
   listThreads(): ThreadState[] {
-    return [...this.threads.values()].sort((a, b) => (b.updatedAt ?? -1) - (a.updatedAt ?? -1));
+    return this.snapshotThreads().sort((a, b) => (b.updatedAt ?? -1) - (a.updatedAt ?? -1));
+  }
+
+  snapshotThreads(): ThreadState[] {
+    return [...this.threads.values()];
   }
 
   listAttention(): Attention[] {

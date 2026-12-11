@@ -340,6 +340,7 @@ uint16_t dock_sessions_publisher(uint32_t source_id, const uint8_t id[DOCK_THREA
     for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
         const session_source_t *source = &storage->sources[i];
         if (source->id != source_id || !source->has_snapshot) continue;
+        if (!id) return source->handle;
         for (unsigned row = 0; row < source->snapshot.row_count; ++row) {
             if (memcmp(source->snapshot.rows[row].thread_id, id, DOCK_THREAD_ID_BYTES) == 0) return source->handle;
         }

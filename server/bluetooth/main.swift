@@ -60,8 +60,8 @@ func queueTranscription(token: String, pcm: Data) {
 
 let connector = DockConnector(name: Data(CommandLine.arguments[1].utf8), onStatus: { status, detail in
     send(["status": status.rawValue, "detail": detail])
-}, onLocate: { id in
-    send(["locate": id])
+}, onLocate: { id, action in
+    send(["locate": id, "paneAction": String(action)])
 }, onVoice: { thread, token, pcm, timing in
     pendingVoice = (token, pcm)
     var fields = timing
@@ -87,7 +87,8 @@ channel.readabilityHandler = { handle in
                     let dated = update["datedSnapshot"].flatMap { Data(base64Encoded: $0) }
                     connector.setSessions(snapshot, locating: locating, dated: dated)
                 } else if let id = update["locate"], let rawResult = update["result"], let result = UInt8(rawResult) {
-                    connector.setLocateResult(id: id, result: result)
+                    let action = update["paneAction"].flatMap { UInt8($0) } ?? 0
+                    connector.setLocateResult(id: id, action: action, result: result)
                 } else if let encoded = update["focus"], let focus = Data(base64Encoded: encoded) {
                     connector.setFocus(focus)
                 } else if let token = update["voiceAck"] {

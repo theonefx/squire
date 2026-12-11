@@ -173,6 +173,7 @@ public:
     {
         dock_voice_stop(false);
         dock_ble_voice_leave_review();
+        if (detail_ && current_ == detail_) set_detail_pane(DOCK_PANE_UNZOOM);
         dock_ble_set_reconnect_enabled(false);
         cancel_swipe();
         if (sessions_) threads_app_set_visible(threads_view_, false);
@@ -349,12 +350,20 @@ private:
         if (current_ == detail_ && page != detail_) {
             dock_voice_stop(false);
             dock_ble_voice_leave_review();
+            set_detail_pane(DOCK_PANE_UNZOOM);
+        } else if (current_ != detail_ && page == detail_) {
+            set_detail_pane(DOCK_PANE_ZOOM);
         }
         lv_obj_add_flag(current_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
         current_ = page;
         threads_app_set_visible(threads_view_, page == sessions_);
         refresh();
+    }
+
+    void set_detail_pane(dock_pane_action_t action)
+    {
+        dock_ble_locate_thread(detail_target_.thread_id, detail_target_.source_id, action);
     }
 
     void refresh()

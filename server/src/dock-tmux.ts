@@ -50,7 +50,23 @@ export async function focusedTmuxThread(threads: ThreadState[]): Promise<string 
   }
 }
 
-export async function locateTmuxThread(threadId: string, threads: ThreadState[]): Promise<number> {
+export type TmuxPaneAction = 0 | 1 | 2;
+let detailPane: { threadId: string; pane: string } | undefined;
+
+export async function locateTmuxThread(threadId: string, threads: ThreadState[],
+                                      action: TmuxPaneAction = 0): Promise<number> {
+  if (action === 2) {
+    if (detailPane?.threadId !== threadId) return 0;
+    const { pane } = detailPane;
+    try {
+      await tmux("if-shell", "-F", "-t", pane, "#{&&:#{pane_active},#{window_zoomed_flag}}",
+        `resize-pane -Z -t ${pane}`);
+      detailPane = undefined;
+      return 0;
+    } catch {
+      return 2;
+    }
+  }
   const thread = threads.find((item) => item.threadId.toLowerCase() === threadId);
   if (!thread || !isOpen(thread)) return 1;
   try {
@@ -76,9 +92,14 @@ export async function locateTmuxThread(threadId: string, threads: ThreadState[])
     const target = candidates.find(({ session }) => session === client?.session) ?? candidates[0];
     const switchSession = client && client.session !== target.session
       ? ["switch-client", "-c", client.name, "-t", target.session, ";"] : [];
-    await tmux(...switchSession, "select-window", "-t", `${target.session}:${target.window}`,
-      ";", "select-pane", "-t", target.pane);
-    console.log("Dock 已定位 tmux pane", target.pane);
+    const select = ["select-pane", "-t", target.pane];
+    if (action === 1) {
+      select.push("-Z", ";", "if-shell", "-F", "-t", target.pane, "#{==:#{window_zoomed_flag},0}",
+        `resize-pane -Z -t ${target.pane}`);
+    }
+    await tmux(...switchSession, "select-window", "-t", `${target.session}:${target.window}`, ";", ...select);
+    if (action === 1) detailPane = { threadId, pane: target.pane };
+    console.log(action === 1 ? "Dock 已最大化 tmux pane" : "Dock 已定位 tmux pane", target.pane);
     return 0;
   } catch {
     return 2;

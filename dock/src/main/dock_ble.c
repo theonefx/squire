@@ -66,6 +66,7 @@ static struct ble_npl_event locate_event;
 static struct ble_npl_event voice_event;
 static struct ble_npl_event review_event;
 static struct ble_npl_callout pairing_timeout;
+static struct ble_npl_callout locate_timeout;
 static struct ble_npl_callout voice_timeout;
 static struct ble_npl_callout voice_retry;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -118,9 +119,15 @@ static struct {
     bool decision_send;
     int64_t decision_at;
 } review;
-static struct {
+typedef struct {
     uint8_t id[DOCK_THREAD_ID_BYTES];
     uint32_t source_id;
+    dock_pane_action_t action;
+} locate_request_t;
+static locate_request_t locate_queue[8];
+static unsigned locate_count;
+static struct {
+    locate_request_t request;
     uint16_t handle;
     dock_locate_status_t status;
     int64_t updated_at;
@@ -518,11 +525,7 @@ dock_locate_status_t dock_ble_get_locate_status(void)
 {
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
-    const int64_t elapsed = now - locate.updated_at;
-    if (locate.status == DOCK_LOCATE_PENDING && elapsed >= 12000000) {
-        locate.status = DOCK_LOCATE_FAILED;
-        locate.updated_at = now;
-    } else if (locate.status != DOCK_LOCATE_PENDING && elapsed >= 4000000) {
+    if (locate.status != DOCK_LOCATE_PENDING && now - locate.updated_at >= 4000000) {
         locate.status = DOCK_LOCATE_IDLE;
     }
     dock_locate_status_t status = locate.status;
@@ -530,54 +533,97 @@ dock_locate_status_t dock_ble_get_locate_status(void)
     return status;
 }
 
-void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t source_id)
+static void schedule_locate(void)
+{
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &locate_event);
+}
+
+void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t source_id, dock_pane_action_t action)
 {
     static const uint8_t empty[DOCK_THREAD_ID_BYTES];
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
-    bool can_send = locate.status != DOCK_LOCATE_PENDING && state.ready && source_id &&
-                    memcmp(id, empty, sizeof(empty)) != 0;
-    if (locate.status != DOCK_LOCATE_PENDING) {
-        locate.status = can_send ? DOCK_LOCATE_PENDING : DOCK_LOCATE_UNAVAILABLE;
+    bool busy = locate.status == DOCK_LOCATE_PENDING || locate_count != 0;
+    bool valid = state.ready && source_id && memcmp(id, empty, sizeof(empty)) != 0;
+    bool enqueue = valid && locate_count < sizeof(locate_queue) / sizeof(locate_queue[0]) &&
+                   (!busy || action != DOCK_PANE_SELECT);
+    if (enqueue) {
+        locate_request_t *request = &locate_queue[locate_count++];
+        request->source_id = source_id;
+        request->action = action;
+        memcpy(request->id, id, sizeof(request->id));
+    } else if (!busy) {
+        locate.status = DOCK_LOCATE_UNAVAILABLE;
         locate.updated_at = now;
-        locate.handle = BLE_HS_CONN_HANDLE_NONE;
-        locate.source_id = source_id;
-        memcpy(locate.id, id, sizeof(locate.id));
     }
     portEXIT_CRITICAL(&state_lock);
-    if (can_send) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &locate_event);
+    if (enqueue) schedule_locate();
 }
 
 static void send_locate_request(struct ble_npl_event *event)
 {
-    uint8_t id[DOCK_THREAD_ID_BYTES];
+    int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
-    bool pending = locate.status == DOCK_LOCATE_PENDING;
-    uint32_t source_id = locate.source_id;
-    memcpy(id, locate.id, sizeof(id));
+    if (locate.status == DOCK_LOCATE_PENDING && now - locate.updated_at >= 12000000) {
+        locate.status = DOCK_LOCATE_FAILED;
+        locate.updated_at = now;
+    }
+    bool starting = locate.status != DOCK_LOCATE_PENDING && locate_count != 0;
+    if (starting) {
+        locate.request = locate_queue[0];
+        --locate_count;
+        memmove(locate_queue, locate_queue + 1, locate_count * sizeof(locate_queue[0]));
+        locate.handle = BLE_HS_CONN_HANDLE_NONE;
+        locate.status = DOCK_LOCATE_PENDING;
+        locate.updated_at = now;
+    }
+    bool unsent = locate.status == DOCK_LOCATE_PENDING && locate.handle == BLE_HS_CONN_HANDLE_NONE;
+    locate_request_t request = locate.request;
     portEXIT_CRITICAL(&state_lock);
-    if (!pending) return;
+    if (!unsent) return;
+    if (starting) ble_npl_callout_reset(&locate_timeout, ble_npl_time_ms_to_ticks32(12000));
 
-    const uint16_t handle = dock_sessions_publisher(source_id, id);
+    const uint16_t handle = dock_sessions_publisher(request.source_id,
+        request.action == DOCK_PANE_UNZOOM ? NULL : request.id);
+    if (handle != BLE_HS_CONN_HANDLE_NONE &&
+        (locate_indicating != BLE_HS_CONN_HANDLE_NONE || voice_indicating == handle || review_indicating == handle)) return;
     struct ble_gap_conn_desc conn;
-    if (handle != BLE_HS_CONN_HANDLE_NONE && voice_indicating != handle && review_indicating != handle &&
-        !(dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle) &&
-        locate_indicating == BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(handle, &conn) == 0 && is_online(&conn)) {
-        portENTER_CRITICAL(&state_lock);
-        locate.handle = handle;
-        portEXIT_CRITICAL(&state_lock);
-        struct os_mbuf *packet = ble_hs_mbuf_from_flat(id, sizeof(id));
+    if (handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(handle, &conn) == 0 && is_online(&conn)) {
+        uint8_t frame[DOCK_THREAD_ID_BYTES + 1];
+        memcpy(frame, request.id, sizeof(request.id));
+        frame[DOCK_THREAD_ID_BYTES] = request.action;
+        const size_t length = request.action == DOCK_PANE_SELECT ? DOCK_THREAD_ID_BYTES : sizeof(frame);
+        struct os_mbuf *packet = ble_hs_mbuf_from_flat(frame, length);
         if (packet) {
+            portENTER_CRITICAL(&state_lock);
+            locate.handle = handle;
+            portEXIT_CRITICAL(&state_lock);
             locate_indicating = handle;
             if (ble_gatts_indicate_custom(handle, locate_value_handle, packet) == 0) return;
+            locate_indicating = BLE_HS_CONN_HANDLE_NONE;
         }
     }
 
-    int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
     locate.status = DOCK_LOCATE_UNAVAILABLE;
-    locate.updated_at = now;
+    locate.updated_at = esp_timer_get_time();
+    bool queued = locate_count != 0;
     portEXIT_CRITICAL(&state_lock);
+    if (queued) schedule_locate();
+}
+
+static void expire_locate(struct ble_npl_event *event)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    int64_t remaining_ms = locate.status == DOCK_LOCATE_PENDING
+        ? (12000000 - (now - locate.updated_at) + 999) / 1000 : 0;
+    portEXIT_CRITICAL(&state_lock);
+    if (remaining_ms > 0) {
+        ble_npl_callout_reset(&locate_timeout, ble_npl_time_ms_to_ticks32(remaining_ms + 1));
+    } else {
+        schedule_locate();
+    }
 }
 
 static unsigned link_count(void)
@@ -938,6 +984,13 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle)
             finish_voice(DOCK_VOICE_FAILED);
         dock_sessions_disconnect(handle);
+        portENTER_CRITICAL(&state_lock);
+        if (locate.status == DOCK_LOCATE_PENDING && locate.handle == handle) {
+            locate.status = DOCK_LOCATE_UNAVAILABLE;
+            locate.updated_at = esp_timer_get_time();
+        }
+        portEXIT_CRITICAL(&state_lock);
+        schedule_locate();
         for (unsigned i = 0; i < DOCK_BLE_MAX_LINKS; ++i) {
             if (links[i] == handle) {
                 links[i] = BLE_HS_CONN_HANDLE_NONE;
@@ -999,6 +1052,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             if (dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle)
                 schedule_voice_chunk();
         }
+        schedule_locate();
         return 0;
     case BLE_GAP_EVENT_REPEAT_PAIRING:
         return BLE_GAP_REPEAT_PAIRING_IGNORE;
@@ -1060,20 +1114,24 @@ static int access_locate(uint16_t conn_handle, uint16_t attr_handle, struct ble_
 {
     struct ble_gap_conn_desc conn;
     if (ble_gap_conn_find(conn_handle, &conn) || !is_online(&conn)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
-    uint8_t packet[DOCK_THREAD_ID_BYTES + 1];
+    uint8_t packet[DOCK_THREAD_ID_BYTES + 2];
     uint16_t length = 0;
-    if (ble_hs_mbuf_to_flat(ctxt->om, packet, sizeof(packet), &length) || length != sizeof(packet))
+    if (ble_hs_mbuf_to_flat(ctxt->om, packet, sizeof(packet), &length) ||
+        (length != sizeof(packet) - 1 && length != sizeof(packet)))
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    if (packet[DOCK_THREAD_ID_BYTES] > 2) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    const uint8_t action = length == sizeof(packet) ? packet[DOCK_THREAD_ID_BYTES] : DOCK_PANE_SELECT;
+    const uint8_t result = packet[length - 1];
+    if (action > DOCK_PANE_UNZOOM || result > 2) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
 
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
     if (locate.status == DOCK_LOCATE_PENDING && locate.handle == conn_handle &&
-        memcmp(locate.id, packet, sizeof(locate.id)) == 0) {
-        locate.status = DOCK_LOCATE_FOUND + packet[DOCK_THREAD_ID_BYTES];
+        locate.request.action == action && memcmp(locate.request.id, packet, DOCK_THREAD_ID_BYTES) == 0) {
+        locate.status = DOCK_LOCATE_FOUND + result;
         locate.updated_at = now;
     }
     portEXIT_CRITICAL(&state_lock);
+    schedule_locate();
     return 0;
 }
 
@@ -1331,6 +1389,7 @@ esp_err_t dock_ble_start(void)
     if (!rc) rc = ble_gatts_count_cfg(services);
     if (!rc) rc = ble_gatts_add_svcs(services);
     if (!rc) rc = ble_npl_callout_init(&pairing_timeout, nimble_port_get_dflt_eventq(), expire_pairing, NULL);
+    if (!rc) rc = ble_npl_callout_init(&locate_timeout, nimble_port_get_dflt_eventq(), expire_locate, NULL);
     if (!rc) rc = ble_npl_callout_init(&voice_timeout, nimble_port_get_dflt_eventq(), expire_voice, NULL);
     if (!rc) rc = ble_npl_callout_init(&voice_retry, nimble_port_get_dflt_eventq(), retry_voice, NULL);
     if (rc) {

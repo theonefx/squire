@@ -27,7 +27,7 @@ function publish(type: string, payload: object): void {
 }
 
 const dockBluetooth = createDockBluetooth((state) => publish("dock-bluetooth", state),
-  (threadId) => locateTmuxThread(threadId, codexEvents.listThreads()),
+  (threadId, action) => locateTmuxThread(threadId, codexEvents.listThreads(), action),
   ({ pcm, sampleRate, token, timing }) => console.log("收到 Dock 录音", {
     token, audioMs: pcm.length * 1000 / (sampleRate * 2), ...timing,
   }), speechRecognition, async ({ threadId, token, text }) => {

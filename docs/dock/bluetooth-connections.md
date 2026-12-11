@@ -41,6 +41,8 @@ ESP32-S3 使用 NimBLE，担任 BLE Peripheral 和 GATT Server。电脑通过 BL
 
 点击会话时，Dock 按来源连接和 Thread UUID 找到发布该会话的电脑，再通过 GATT indication 发送 16 字节 UUID。Server 把定位结果写回同一特征，格式为原 UUID 加一个字节，取值 0、1、2 分别表示已选中、找不到唯一匹配和执行失败。页脚短暂显示结果。请求及回执都经过已认证的 BLE 连接。
 
+进入或退出会话详情时，Dock 在 UUID 后追加一个操作字节。取值 1 表示定位并最大化 pane，取值 2 表示恢复分屏。回执在原请求末尾追加同样的结果字节。退出时 Server 仅恢复这次详情所关联且仍处于最大化状态的 pane。此功能需要同时更新 Dock 固件和 Server。
+
 Server 在本机 tmux 中查找正在运行 Codex 的 pane，优先匹配当前状态栏里的完整 Thread ID，也支持匹配唯一的当前会话标题。它选择对应的 window 和 pane，必要时切换 tmux 客户端的 session。同一会话匹配到多个 pane、标题重复或当前没有可用标识时，保留当前位置。可在 Codex 的 `/statusline` 中打开 Thread ID 来精确定位。
 
 蓝牙连接期间，Server 每 500 毫秒检查一次获得焦点的 tmux 客户端。当焦点会话变化时，通过特征 `ED3AA5EA-F8DA-4D2D-8CC7-FEC64DF652D6` 写入 16 字节 Thread UUID，全零表示没有可确定的焦点会话。Dock 按连接保存焦点，各 Server 只更新自己的高亮行。最近一次焦点变化的目标在视野外时，列表会滚动到该项。

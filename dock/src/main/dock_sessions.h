@@ -61,6 +61,7 @@ void dock_sessions_set_source_name(uint16_t handle, const char *name);
 const char *dock_sessions_source_name(const dock_sessions_state_t *state, uint32_t source_id);
 bool dock_sessions_read(dock_sessions_state_t *out, uint32_t revision);
 bool dock_sessions_has_unread(void);
+// id 为 NULL 时，只按来源查找连接。
 uint16_t dock_sessions_publisher(uint32_t source_id, const uint8_t id[DOCK_THREAD_ID_BYTES]);
 void dock_sessions_set_focus(uint16_t handle, const uint8_t id[DOCK_THREAD_ID_BYTES]);
 bool dock_sessions_read_focus(dock_session_focus_t out[DOCK_SESSIONS_MAX_SOURCES], uint32_t *revision);

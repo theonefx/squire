@@ -47,7 +47,7 @@ final class ConnectorWindow: NSObject, NSApplicationDelegate {
         status.stringValue = "Waiting for macOS Bluetooth access…"
         connector = DockConnector(name: Data(name.stringValue.utf8), onStatus: { [weak self] _, message in
             self?.status.stringValue = message
-        }, onLocate: { _ in })
+        }, onLocate: { _, _ in })
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -66,7 +66,7 @@ struct SquireDockConnectorApp {
             withExtendedLifetime(delegate) { app.run() }
         } else if arguments.count == 2, validName(arguments[1]) {
             let connector = DockConnector(name: Data(arguments[1].utf8), onStatus: { _, message in print(message) },
-                                          onLocate: { _ in })
+                                          onLocate: { _, _ in })
             withExtendedLifetime(connector) { RunLoop.main.run() }
         } else {
             print("Usage: SquireDockConnector 'Mac mini' (1–24 printable ASCII characters)")

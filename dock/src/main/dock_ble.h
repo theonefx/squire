@@ -51,6 +51,12 @@ typedef enum {
 } dock_locate_status_t;
 
 typedef enum {
+    DOCK_PANE_SELECT = 0,
+    DOCK_PANE_ZOOM = 1,
+    DOCK_PANE_UNZOOM = 2,
+} dock_pane_action_t;
+
+typedef enum {
     DOCK_VOICE_IDLE, DOCK_VOICE_SENDING, DOCK_VOICE_RECEIVED, DOCK_VOICE_FAILED,
 } dock_voice_delivery_t;
 
@@ -76,7 +82,7 @@ void dock_ble_set_reconnect_enabled(bool enabled);
 void dock_ble_open_pairing(void);
 bool dock_ble_forget_peer(const dock_ble_peer_id_t *id);
 void dock_ble_get_state(dock_ble_state_t *out);
-void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t source_id);
+void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t source_id, dock_pane_action_t action);
 dock_locate_status_t dock_ble_get_locate_status(void);
 // 录音任务保留缓冲区，直到蓝牙状态不再是 DOCK_VOICE_SENDING。
 bool dock_ble_begin_voice(const dock_session_row_t *thread, const uint8_t *adpcm);

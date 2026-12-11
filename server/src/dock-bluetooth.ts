@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import type { ActiveSpeechRecognitionEngine } from "./config.ts";
 import type { DockSessionsSnapshots } from "./dock-sessions.ts";
 import { threadIdPattern } from "./dock-sessions.ts";
+import type { TmuxPaneAction } from "./dock-tmux.ts";
 
 const run = promisify(execFile);
 const nativeSource = fileURLToPath(new URL("../bluetooth/", import.meta.url));
@@ -82,7 +83,7 @@ async function buildConnector(signal: AbortSignal): Promise<string> {
 }
 
 export function createDockBluetooth(onChange: (state: DockBluetoothState) => void,
-                                    onLocate: (threadId: string) => Promise<number>,
+                                    onLocate: (threadId: string, action: TmuxPaneAction) => Promise<number>,
                                     onVoice: (recording: DockVoiceRecording) => void,
                                     speechRecognition: ActiveSpeechRecognitionEngine,
                                     onTranscript: (transcript: DockVoiceTranscript) => Promise<void>) {
@@ -220,10 +221,11 @@ export function createDockBluetooth(onChange: (state: DockBluetoothState) => voi
         }
         if (typeof locate !== "string" || !/^[0-9a-f]{32}$/.test(locate) || locating) return;
         const threadId = uuidFromHex(locate);
+        const action = message.paneAction === "1" ? 1 : message.paneAction === "2" ? 2 : 0;
         locating = true;
-        void Promise.resolve().then(() => onLocate(threadId)).catch(() => 2).then((result) => {
+        void Promise.resolve().then(() => onLocate(threadId, action)).catch(() => 2).then((result) => {
           locating = false;
-          if (!socket.destroyed) socket.write(JSON.stringify({ locate, result: String(result) }) + "\n");
+          if (!socket.destroyed) socket.write(JSON.stringify({ locate, paneAction: String(action), result: String(result) }) + "\n");
         });
       } catch {
         // 忽略连接器发送的无效状态。

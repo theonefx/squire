@@ -301,7 +301,7 @@ static void select_thread(lv_event_t *event)
     view->selection.row_number = index;
     view->selection.active = true;
     update_selection(view);
-    if (view->snapshot.online) dock_ble_locate_thread(row->thread_id, row->source_id);
+    if (view->snapshot.online) dock_ble_locate_thread(row->thread_id, row->source_id, DOCK_PANE_SELECT);
 }
 
 static void create_thread_row(threads_view_t *view, unsigned index)

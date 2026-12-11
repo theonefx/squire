@@ -17,7 +17,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private let voiceReviewID = CBUUID(string: "DE97F018-6024-40ED-AF45-F98682477A27")
     private let name: Data
     private let onStatus: (DockBluetoothStatus, String) -> Void
-    private let onLocate: (String) -> Void
+    private let onLocate: (String, UInt8) -> Void
     private let onVoice: ((String, String, Data, [String: String]) -> Void)?
     private let onVoiceDecision: ((String, Bool) -> Void)?
     private var dock: CBPeripheral?
@@ -46,7 +46,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private var latestFocus: Data?
     private var sentFocus: Data?
     private var pendingFocus: Data?
-    private var locateRequest: (id: String, bytes: Data)?
+    private var locateRequest: (id: String, action: UInt8, bytes: Data)?
     private var authenticated = false
     private var waitingForLocateSubscription = false
     private var latestSessions: Data?
@@ -60,7 +60,7 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
     private var transfer: (snapshot: SessionSnapshot, offset: Int)?
 
     init(name: Data, onStatus: @escaping (DockBluetoothStatus, String) -> Void,
-         onLocate: @escaping (String) -> Void, onVoice: ((String, String, Data, [String: String]) -> Void)? = nil,
+         onLocate: @escaping (String, UInt8) -> Void, onVoice: ((String, String, Data, [String: String]) -> Void)? = nil,
          onVoiceDecision: ((String, Bool) -> Void)? = nil) {
         self.name = name
         self.onStatus = onStatus
@@ -247,10 +247,16 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
             onVoiceDecision?(token, action == 1)
             return
         }
-        guard characteristic.uuid == locateID, bytes.count == 16 else { return }
-        let id = bytes.map { String(format: "%02x", $0) }.joined()
-        locateRequest = (id, bytes)
-        onLocate(id)
+        guard characteristic.uuid == locateID else { return }
+        let action: UInt8
+        switch bytes.count {
+        case 16: action = 0
+        case 17 where bytes.last == 1 || bytes.last == 2: action = bytes[bytes.startIndex + 16]
+        default: return
+        }
+        let id = bytes.prefix(16).map { String(format: "%02x", $0) }.joined()
+        locateRequest = (id, action, bytes)
+        onLocate(id, action)
     }
 
     private func receiveVoice(_ bytes: Data) {
@@ -435,8 +441,9 @@ final class DockConnector: NSObject, CBCentralManagerDelegate, CBPeripheralDeleg
         dock.writeValue(frame, for: voiceReviewCharacteristic, type: .withResponse)
     }
 
-    func setLocateResult(id: String, result: UInt8) {
-        guard let dock, let locateCharacteristic, let request = locateRequest, request.id == id else { return }
+    func setLocateResult(id: String, action: UInt8, result: UInt8) {
+        guard let dock, let locateCharacteristic, let request = locateRequest,
+              request.id == id, request.action == action else { return }
         locateRequest = nil
         var packet = request.bytes
         packet.append(result)

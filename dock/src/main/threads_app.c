@@ -177,23 +177,22 @@ static void start_unread_blink(lv_obj_t *marker)
     lv_anim_start(&blink);
 }
 
-static void set_tap_opacity(void *object, int32_t opacity)
+static void set_focus_flash_opacity(void *object, int32_t opacity)
 {
     lv_obj_set_style_bg_opa(object, opacity, 0);
 }
 
-static void animate_tap(threads_view_t *view, lv_obj_t *row)
+static void animate_focus(threads_view_t *view, lv_obj_t *row)
 {
-    if (!view->tap_overlay) {
-        view->tap_overlay = dock_ui_block(row, 0, 0, lv_pct(100), lv_pct(100), 10, DOCK_ACCENT);
-    } else if (lv_obj_get_parent(view->tap_overlay) != row) {
-        lv_obj_set_parent(view->tap_overlay, row);
+    if (!view->focus_flash) {
+        view->focus_flash = dock_ui_block(row, 0, 0, lv_pct(100), lv_pct(100), 10, DOCK_ACCENT);
+    } else if (lv_obj_get_parent(view->focus_flash) != row) {
+        lv_obj_set_parent(view->focus_flash, row);
     }
-    view->tap_started_at = lv_tick_get();
     lv_anim_t animation;
     lv_anim_init(&animation);
-    lv_anim_set_var(&animation, view->tap_overlay);
-    lv_anim_set_exec_cb(&animation, set_tap_opacity);
+    lv_anim_set_var(&animation, view->focus_flash);
+    lv_anim_set_exec_cb(&animation, set_focus_flash_opacity);
     lv_anim_set_values(&animation, LV_OPA_30, LV_OPA_TRANSP);
     lv_anim_set_duration(&animation, 260);
     lv_anim_set_path_cb(&animation, lv_anim_path_ease_out);
@@ -208,29 +207,44 @@ static const dock_session_focus_t *source_focus(const threads_view_t *view, uint
     return NULL;
 }
 
+const dock_session_row_t *threads_app_selected(const threads_view_t *view)
+{
+    if (!view->selection.active) return NULL;
+    const dock_sessions_state_t *snapshot = &view->snapshot;
+    if (memcmp(view->selection.thread_id, empty_thread_id, DOCK_THREAD_ID_BYTES) == 0) {
+        const unsigned index = view->selection.row_number;
+        if (view->selection.revision == snapshot->revision && index < snapshot->row_count) {
+            return &snapshot->rows[index];
+        }
+        return NULL;
+    }
+    for (unsigned i = 0; i < snapshot->row_count; ++i) {
+        const dock_session_row_t *row = &snapshot->rows[i];
+        if (view->selection.source_id == row->source_id &&
+            memcmp(view->selection.thread_id, row->thread_id, DOCK_THREAD_ID_BYTES) == 0) return row;
+    }
+    return NULL;
+}
+
 static void update_selection(threads_view_t *view)
 {
     const dock_sessions_state_t *snapshot = &view->snapshot;
     if (!snapshot->online) {
-        view->selection.active = false;
         view->reveal_selection = false;
         view->animate_selection = false;
     }
-    const bool use_id = memcmp(view->selection.thread_id, empty_thread_id, sizeof(empty_thread_id)) != 0;
+    const dock_session_row_t *selection = threads_app_selected(view);
     lv_obj_t *highlighted = NULL;
     for (unsigned i = 0; i < view->rendered_count; ++i) {
         const dock_session_row_t *row = &snapshot->rows[i];
         const dock_session_focus_t *focus = source_focus(view, row->source_id);
-        bool selected = false;
-        if (snapshot->online && focus) {
-            selected = memcmp(focus->thread_id, empty_thread_id, DOCK_THREAD_ID_BYTES) != 0 &&
-                       memcmp(focus->thread_id, row->thread_id, DOCK_THREAD_ID_BYTES) == 0;
-        } else if (view->selection.active && view->selection.source_id == row->source_id) {
-            selected = use_id ? memcmp(view->selection.thread_id, row->thread_id, DOCK_THREAD_ID_BYTES) == 0
-                              : view->selection.revision == snapshot->revision && view->selection.row_number == i;
-        }
-        lv_obj_set_state(view->rows[i].row, LV_STATE_USER_1, selected);
-        if (selected && row->source_id == view->reveal.source_id &&
+        const bool focused = snapshot->online && focus &&
+                             memcmp(focus->thread_id, empty_thread_id, DOCK_THREAD_ID_BYTES) != 0 &&
+                             memcmp(focus->thread_id, row->thread_id, DOCK_THREAD_ID_BYTES) == 0;
+        const bool selected = row == selection;
+        lv_obj_set_state(view->rows[i].row, LV_STATE_USER_1, focused);
+        lv_obj_set_state(view->rows[i].row, LV_STATE_USER_2, selected);
+        if (focused && row->source_id == view->reveal.source_id &&
             memcmp(row->thread_id, view->reveal.thread_id, DOCK_THREAD_ID_BYTES) == 0) {
             highlighted = view->rows[i].row;
         }
@@ -242,8 +256,7 @@ static void update_selection(threads_view_t *view)
         }
         if (view->animate_selection && !view->scrolling) {
             view->animate_selection = false;
-            if (!view->tap_overlay || lv_obj_get_parent(view->tap_overlay) != highlighted ||
-                lv_tick_elaps(view->tap_started_at) >= 750) animate_tap(view, highlighted);
+            animate_focus(view, highlighted);
         }
     }
 }
@@ -275,22 +288,19 @@ static bool sync_focus(threads_view_t *view)
     return true;
 }
 
-static void locate_thread(lv_event_t *event)
+static void select_thread(lv_event_t *event)
 {
     threads_view_t *view = lv_event_get_user_data(event);
     const int index = lv_obj_get_index(lv_event_get_target_obj(event));
-    if (!view->visible || index < 0 || index >= view->rendered_count || !view->snapshot.online) return;
+    if (!view->visible || index < 0 || index >= view->rendered_count) return;
     const dock_session_row_t *row = &view->snapshot.rows[index];
-    animate_tap(view, view->rows[index].row);
-    if (!source_focus(view, row->source_id)) {
-        memcpy(view->selection.thread_id, row->thread_id, sizeof(view->selection.thread_id));
-        view->selection.source_id = row->source_id;
-        view->selection.revision = view->snapshot.revision;
-        view->selection.row_number = index;
-        view->selection.active = true;
-        update_selection(view);
-    }
-    dock_ble_locate_thread(row->thread_id, row->source_id);
+    memcpy(view->selection.thread_id, row->thread_id, sizeof(view->selection.thread_id));
+    view->selection.source_id = row->source_id;
+    view->selection.revision = view->snapshot.revision;
+    view->selection.row_number = index;
+    view->selection.active = true;
+    update_selection(view);
+    if (view->snapshot.online) dock_ble_locate_thread(row->thread_id, row->source_id);
 }
 
 static void create_thread_row(threads_view_t *view, unsigned index)
@@ -301,10 +311,12 @@ static void create_thread_row(threads_view_t *view, unsigned index)
     const int height = lv_font_get_line_height(&title_font);
     row->row = dock_ui_block(list, 0, y, lv_pct(100), SESSION_ROW_HEIGHT, 10, 0x161e2b);
     lv_obj_set_style_bg_color(row->row, lv_color_hex(0x304d56), LV_STATE_USER_1);
-    lv_obj_set_style_bg_color(row->row, lv_color_hex(0x365e66), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_color(row->row, lv_color_hex(0x365e66), LV_STATE_USER_1 | LV_STATE_PRESSED);
+    lv_obj_set_style_outline_color(row->row, lv_color_hex(DOCK_ACCENT), LV_STATE_USER_2);
+    lv_obj_set_style_outline_width(row->row, 2, LV_STATE_USER_2);
+    lv_obj_set_style_outline_pad(row->row, -2, LV_STATE_USER_2);
+    lv_obj_set_style_outline_opa(row->row, LV_OPA_COVER, LV_STATE_USER_2);
     lv_obj_add_flag(row->row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(row->row, locate_thread, LV_EVENT_CLICKED, view);
+    lv_obj_add_event_cb(row->row, select_thread, LV_EVENT_CLICKED, view);
     row->status_icon = dock_ui_label(row->row, 0, 0, "", &lv_font_montserrat_18, DOCK_MUTED);
     lv_obj_set_width(row->status_icon, SESSION_STATUS_WIDTH);
     lv_obj_set_style_text_align(row->status_icon, LV_TEXT_ALIGN_CENTER, 0);
@@ -395,6 +407,30 @@ void threads_app_build(threads_view_t *view, lv_obj_t *screen)
                                  &lv_font_montserrat_14, DOCK_ACCENT);
     view->summary = dock_ui_label(screen, 0, 0, "", &lv_font_montserrat_14, DOCK_MUTED);
     lv_obj_align(view->summary, LV_ALIGN_TOP_RIGHT, -inset, footer_top);
+}
+
+void threads_detail_build(threads_detail_view_t *view, lv_obj_t *page)
+{
+    const int inset = DOCK_CONTENT_INSET;
+    const int width = 480 - 2 * inset;
+    lv_obj_t *card = dock_ui_block(page, inset, inset, width, 300, 14, 0x161e2b);
+    dock_ui_label(card, 18, 16, "Session details", &lv_font_montserrat_18, DOCK_ACCENT);
+    view->title = dock_ui_label(card, 18, 54, "", &title_font, DOCK_TEXT);
+    lv_obj_set_size(view->title, width - 36, 166);
+    lv_label_set_long_mode(view->title, LV_LABEL_LONG_MODE_DOTS);
+    view->status = dock_ui_label(card, 18, 228, "", &lv_font_montserrat_18, DOCK_TEXT);
+    view->read_state = dock_ui_label(card, 18, 263, "", &lv_font_montserrat_18, DOCK_MUTED);
+}
+
+void threads_detail_show(threads_detail_view_t *view, const dock_session_row_t *row)
+{
+    const char *status = row->status == THREAD_ACTIVE ? "Working" :
+                         row->status == THREAD_ERROR ? "Error" : "Idle";
+    const char *read_state = row->read_state == THREAD_UNREAD ? "Unread" :
+                             row->read_state == THREAD_READ ? "Read" : "Unknown";
+    lv_label_set_text(view->title, row->title);
+    lv_label_set_text_fmt(view->status, "Status: %s", status);
+    lv_label_set_text_fmt(view->read_state, "Read state: %s", read_state);
 }
 
 static void update_blinking(threads_view_t *view)

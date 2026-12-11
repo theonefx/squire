@@ -2,6 +2,7 @@
 #include <array>
 #include "bluetooth_view.h"
 #include "dock_ble.h"
+#include "driver/gpio.h"
 #include "esp_brookesia.hpp"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -11,6 +12,31 @@
 namespace {
 
 constexpr unsigned icon_size = 112;
+
+struct Key {
+    gpio_num_t pin;
+    bool sampled = false;
+    bool pressed = false;
+    uint32_t changed_at = 0;
+
+    void reset()
+    {
+        sampled = pressed = gpio_get_level(pin) == 0;
+        changed_at = lv_tick_get();
+    }
+
+    bool pressed_once()
+    {
+        const bool low = gpio_get_level(pin) == 0;
+        if (low != sampled) {
+            sampled = low;
+            changed_at = lv_tick_get();
+        }
+        if (sampled == pressed || lv_tick_elaps(changed_at) < 25) return false;
+        pressed = sampled;
+        return pressed;
+    }
+};
 
 constexpr auto make_icon()
 {
@@ -60,8 +86,10 @@ public:
         home_ = dock_ui_block(screen, 0, 0, 480, 480, 0, DOCK_BG);
         sessions_ = dock_ui_block(screen, 0, 0, 480, 480, 0, DOCK_BG);
         bluetooth_ = dock_ui_block(screen, 0, 0, 480, 480, 0, DOCK_BG);
+        detail_ = dock_ui_block(screen, 0, 0, 480, 480, 0, DOCK_BG);
         lv_obj_add_flag(sessions_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(bluetooth_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(detail_, LV_OBJ_FLAG_HIDDEN);
         current_ = home_;
 
         const auto back = [](lv_event_t *event) {
@@ -76,9 +104,11 @@ public:
             app->show_page(app->bluetooth_);
         }, this, &sessions_status_);
         threads_app_build(threads_view_, sessions_);
+        threads_detail_build(&detail_view_, detail_);
         bluetooth_view_build(&bluetooth_view_, bluetooth_);
         enable_swipe_back(sessions_);
         enable_swipe_back(bluetooth_);
+        enable_swipe_back(detail_);
         swipe_image_ = lv_image_create(screen);
         lv_obj_remove_flag(swipe_image_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(swipe_image_, LV_OBJ_FLAG_HIDDEN);
@@ -90,6 +120,7 @@ public:
             auto *app = static_cast<ThreadsApp *>(lv_timer_get_user_data(timer));
             app->refresh();
         }, 250, this);
+        start_keys();
         dock_ble_set_reconnect_enabled(true);
         ESP_LOGI("dock", SQUIRE_DOCK_NAME " opened from Brookesia");
         return true;
@@ -100,7 +131,7 @@ public:
         if (swiping_) return true;
         if (current_ && current_ == bluetooth_ && bluetooth_view_dismiss_forget(&bluetooth_view_)) return true;
         if (current_ != home_) {
-            show_page(home_);
+            show_page(parent_page());
             return true;
         }
         return notifyCoreClosed();
@@ -112,6 +143,7 @@ public:
         cancel_swipe();
         threads_app_set_visible(threads_view_, false);
         if (bluetooth_timer_) lv_timer_pause(bluetooth_timer_);
+        if (keys_timer_) lv_timer_pause(keys_timer_);
         return true;
     }
 
@@ -121,6 +153,11 @@ public:
         threads_app_set_visible(threads_view_, current_ == sessions_);
         refresh();
         if (bluetooth_timer_) lv_timer_resume(bluetooth_timer_);
+        if (keys_timer_) {
+            back_key_.reset();
+            confirm_key_.reset();
+            lv_timer_resume(keys_timer_);
+        }
         return true;
     }
 
@@ -130,10 +167,13 @@ public:
         cancel_swipe();
         if (sessions_) threads_app_set_visible(threads_view_, false);
         if (bluetooth_timer_) lv_timer_delete(bluetooth_timer_);
+        if (keys_timer_) lv_timer_delete(keys_timer_);
         bluetooth_timer_ = nullptr;
+        keys_timer_ = nullptr;
         home_ = nullptr;
         sessions_ = nullptr;
         bluetooth_ = nullptr;
+        detail_ = nullptr;
         current_ = nullptr;
         swipe_image_ = nullptr;
         swipe_shield_ = nullptr;
@@ -143,6 +183,43 @@ public:
     }
 
 private:
+    void start_keys()
+    {
+        const gpio_config_t config = {
+            .pin_bit_mask = (1ULL << GPIO_NUM_0) | (1ULL << GPIO_NUM_18),
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        if (gpio_config(&config) != ESP_OK) {
+            ESP_LOGW("dock", "Could not initialize the Squire Dock keys");
+            return;
+        }
+        back_key_.reset();
+        confirm_key_.reset();
+        // 在 LVGL 任务中消抖和切页，避免在 GPIO 回调中操作界面。
+        keys_timer_ = lv_timer_create([](lv_timer_t *timer) {
+            auto *app = static_cast<ThreadsApp *>(lv_timer_get_user_data(timer));
+            const bool back = app->back_key_.pressed_once();
+            const bool confirm = app->confirm_key_.pressed_once();
+            if (app->swiping_) return;
+            if (back) {
+                app->back();
+            } else if (confirm && app->current_ == app->sessions_) {
+                const dock_session_row_t *row = threads_app_selected(app->threads_view_);
+                if (!row) return;
+                threads_detail_show(&app->detail_view_, row);
+                app->show_page(app->detail_);
+            }
+        }, 15, this);
+    }
+
+    lv_obj_t *parent_page() const
+    {
+        return current_ == detail_ ? sessions_ : home_;
+    }
+
     void enable_swipe_back(lv_obj_t *page)
     {
         // 接收空白区域的触摸，并在当前子页处理从列表及按钮冒泡的手势。
@@ -181,7 +258,7 @@ private:
             lv_obj_remove_flag(swipe_image_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(current_, LV_OBJ_FLAG_HIDDEN);
         }
-        lv_obj_remove_flag(home_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(parent_page(), LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(swipe_shield_, LV_OBJ_FLAG_HIDDEN);
         const int32_t width = lv_obj_get_width(current_);
         lv_anim_t slide;
@@ -201,7 +278,7 @@ private:
 
     void finish_swipe()
     {
-        show_page(home_);
+        show_page(parent_page());
         release_swipe();
     }
 
@@ -209,7 +286,7 @@ private:
     {
         if (!swiping_) return;
         lv_anim_delete(swipe_target_, move_page);
-        lv_obj_add_flag(home_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(parent_page(), LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(current_, LV_OBJ_FLAG_HIDDEN);
         release_swipe();
     }
@@ -247,6 +324,7 @@ private:
     lv_obj_t *home_ = nullptr;
     lv_obj_t *sessions_ = nullptr;
     lv_obj_t *bluetooth_ = nullptr;
+    lv_obj_t *detail_ = nullptr;
     lv_obj_t *current_ = nullptr;
     lv_obj_t *swipe_image_ = nullptr;
     lv_obj_t *swipe_shield_ = nullptr;
@@ -256,7 +334,11 @@ private:
     lv_obj_t *home_status_ = nullptr;
     lv_obj_t *sessions_status_ = nullptr;
     lv_timer_t *bluetooth_timer_ = nullptr;
+    lv_timer_t *keys_timer_ = nullptr;
+    Key back_key_{GPIO_NUM_0};
+    Key confirm_key_{GPIO_NUM_18};
     bluetooth_view_t bluetooth_view_{};
+    threads_detail_view_t detail_view_{};
     threads_view_t *threads_view_ = nullptr;
 };
 

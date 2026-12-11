@@ -1,6 +1,8 @@
 # Squire Dock 本地开发
 
-dock 使用 ESP32-S3，需求见 [dock 需求说明](../docs/dock/requirements.md)。`demo/` 是以 Git 子模块引入的微雪官方示例，硬件与示例介绍见其[中文说明](demo/README_ZH.md)。
+Dock 使用微雪 ESP32-S3-Touch-AMOLED-2.16，配备 480 × 480 的 2.16 英寸 AMOLED 触摸屏和通过 ES7210 采集的双麦克风。引脚、原理图和烧录资料见[微雪官方文档](https://docs.waveshare.net/ESP32-S3-Touch-AMOLED-2.16/)。
+
+使用需求见 [Dock 需求说明](../docs/dock/requirements.md)。`demo/` 是以 Git 子模块引入的微雪官方示例，示例介绍见其[中文说明](demo/README_ZH.md)。
 
 ## 本地环境
 

@@ -57,7 +57,7 @@ static bool forget_pending;
 static uint16_t locate_value_handle;
 static struct {
     uint8_t id[DOCK_THREAD_ID_BYTES];
-    uint32_t revision;
+    uint32_t source_id;
     uint16_t handle;
     dock_locate_status_t status;
     int64_t updated_at;
@@ -95,17 +95,18 @@ dock_locate_status_t dock_ble_get_locate_status(void)
     return status;
 }
 
-void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t revision)
+void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t source_id)
 {
     static const uint8_t empty[DOCK_THREAD_ID_BYTES];
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
-    bool can_send = locate.status != DOCK_LOCATE_PENDING && state.ready && memcmp(id, empty, sizeof(empty)) != 0;
+    bool can_send = locate.status != DOCK_LOCATE_PENDING && state.ready && source_id &&
+                    memcmp(id, empty, sizeof(empty)) != 0;
     if (locate.status != DOCK_LOCATE_PENDING) {
         locate.status = can_send ? DOCK_LOCATE_PENDING : DOCK_LOCATE_UNAVAILABLE;
         locate.updated_at = now;
         locate.handle = BLE_HS_CONN_HANDLE_NONE;
-        locate.revision = revision;
+        locate.source_id = source_id;
         memcpy(locate.id, id, sizeof(locate.id));
     }
     portEXIT_CRITICAL(&state_lock);
@@ -117,12 +118,12 @@ static void send_locate_request(struct ble_npl_event *event)
     uint8_t id[DOCK_THREAD_ID_BYTES];
     portENTER_CRITICAL(&state_lock);
     bool pending = locate.status == DOCK_LOCATE_PENDING;
-    uint32_t revision = locate.revision;
+    uint32_t source_id = locate.source_id;
     memcpy(id, locate.id, sizeof(id));
     portEXIT_CRITICAL(&state_lock);
     if (!pending) return;
 
-    const uint16_t handle = dock_sessions_publisher(revision);
+    const uint16_t handle = dock_sessions_publisher(source_id, id);
     struct ble_gap_conn_desc conn;
     if (handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(handle, &conn) == 0 && is_online(&conn)) {
         portENTER_CRITICAL(&state_lock);

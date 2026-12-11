@@ -32,21 +32,19 @@ typedef struct {
     struct {
         uint8_t thread_id[DOCK_THREAD_ID_BYTES];
         uint32_t revision;
-        uint16_t source_handle;
-        uint8_t row_number;
+        uint32_t source_id;
+        uint16_t row_number;
         bool active;
     } selection;
-    struct {
-        uint8_t thread_id[DOCK_THREAD_ID_BYTES];
-        uint16_t source_handle;
-        bool known;
-    } focus;
+    dock_session_focus_t focus[DOCK_SESSIONS_MAX_SOURCES];
+    dock_session_focus_t reveal;
+    uint32_t focus_revision;
     bool reveal_selection;
     bool animate_selection;
     bool visible;
     bool scrolling;
     bool dirty;
-    uint8_t rendered_count;
+    uint16_t rendered_count;
     dock_locate_status_t locate_status;
 } threads_view_t;
 

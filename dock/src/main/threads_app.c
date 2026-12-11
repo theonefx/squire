@@ -200,10 +200,18 @@ static void animate_tap(threads_view_t *view, lv_obj_t *row)
     lv_anim_start(&animation);
 }
 
+static const dock_session_focus_t *source_focus(const threads_view_t *view, uint32_t source_id)
+{
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        if (view->focus[i].source_id == source_id) return &view->focus[i];
+    }
+    return NULL;
+}
+
 static void update_selection(threads_view_t *view)
 {
     const dock_sessions_state_t *snapshot = &view->snapshot;
-    if (!snapshot->online || snapshot->source_handle != view->selection.source_handle) {
+    if (!snapshot->online) {
         view->selection.active = false;
         view->reveal_selection = false;
         view->animate_selection = false;
@@ -211,11 +219,21 @@ static void update_selection(threads_view_t *view)
     const bool use_id = memcmp(view->selection.thread_id, empty_thread_id, sizeof(empty_thread_id)) != 0;
     lv_obj_t *highlighted = NULL;
     for (unsigned i = 0; i < view->rendered_count; ++i) {
-        const bool selected = view->selection.active && (use_id
-            ? memcmp(view->selection.thread_id, snapshot->rows[i].thread_id, sizeof(empty_thread_id)) == 0
-            : view->selection.revision == snapshot->revision && view->selection.row_number == i);
+        const dock_session_row_t *row = &snapshot->rows[i];
+        const dock_session_focus_t *focus = source_focus(view, row->source_id);
+        bool selected = false;
+        if (snapshot->online && focus) {
+            selected = memcmp(focus->thread_id, empty_thread_id, DOCK_THREAD_ID_BYTES) != 0 &&
+                       memcmp(focus->thread_id, row->thread_id, DOCK_THREAD_ID_BYTES) == 0;
+        } else if (view->selection.active && view->selection.source_id == row->source_id) {
+            selected = use_id ? memcmp(view->selection.thread_id, row->thread_id, DOCK_THREAD_ID_BYTES) == 0
+                              : view->selection.revision == snapshot->revision && view->selection.row_number == i;
+        }
         lv_obj_set_state(view->rows[i].row, LV_STATE_USER_1, selected);
-        if (selected) highlighted = view->rows[i].row;
+        if (selected && row->source_id == view->reveal.source_id &&
+            memcmp(row->thread_id, view->reveal.thread_id, DOCK_THREAD_ID_BYTES) == 0) {
+            highlighted = view->rows[i].row;
+        }
     }
     if (highlighted && view->visible && !view->scrolling) {
         if (view->reveal_selection) {
@@ -232,25 +250,28 @@ static void update_selection(threads_view_t *view)
 
 static bool sync_focus(threads_view_t *view)
 {
-    const dock_sessions_state_t *snapshot = &view->snapshot;
-    uint8_t id[DOCK_THREAD_ID_BYTES];
-    if (!snapshot->online || !dock_sessions_read_focus(snapshot->source_handle, id)) {
-        view->focus.known = false;
-        return false;
-    }
-    if (view->focus.known && view->focus.source_handle == snapshot->source_handle &&
-        memcmp(view->focus.thread_id, id, sizeof(id)) == 0) return false;
+    const uint32_t previous = view->focus_revision;
+    if (!dock_sessions_read_focus(view->focus, &view->focus_revision)) return false;
 
-    view->focus.known = true;
-    view->focus.source_handle = snapshot->source_handle;
-    memcpy(view->focus.thread_id, id, sizeof(id));
-    const bool same_selection = view->selection.active && view->selection.source_handle == snapshot->source_handle &&
-                                memcmp(view->selection.thread_id, id, sizeof(id)) == 0;
-    view->selection.active = memcmp(id, empty_thread_id, sizeof(id)) != 0;
-    view->selection.source_handle = snapshot->source_handle;
-    memcpy(view->selection.thread_id, id, sizeof(id));
-    view->reveal_selection = view->selection.active && !same_selection;
-    if (!same_selection) view->animate_selection = view->selection.active;
+    const dock_session_focus_t *latest = NULL;
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        const dock_session_focus_t *focus = &view->focus[i];
+        if (focus->source_id && focus->revision > previous &&
+            memcmp(focus->thread_id, empty_thread_id, DOCK_THREAD_ID_BYTES) != 0 &&
+            (!latest || focus->revision > latest->revision)) latest = focus;
+    }
+    if (latest) {
+        view->reveal = *latest;
+        view->reveal_selection = true;
+        view->animate_selection = true;
+    } else if (view->reveal.source_id) {
+        const dock_session_focus_t *current = source_focus(view, view->reveal.source_id);
+        if (!current || memcmp(current->thread_id, view->reveal.thread_id, DOCK_THREAD_ID_BYTES) != 0) {
+            view->reveal.source_id = 0;
+            view->reveal_selection = false;
+            view->animate_selection = false;
+        }
+    }
     return true;
 }
 
@@ -259,17 +280,17 @@ static void locate_thread(lv_event_t *event)
     threads_view_t *view = lv_event_get_user_data(event);
     const int index = lv_obj_get_index(lv_event_get_target_obj(event));
     if (!view->visible || index < 0 || index >= view->rendered_count || !view->snapshot.online) return;
-    const uint8_t *id = view->snapshot.rows[index].thread_id;
+    const dock_session_row_t *row = &view->snapshot.rows[index];
     animate_tap(view, view->rows[index].row);
-    if (!view->focus.known) {
-        memcpy(view->selection.thread_id, id, sizeof(view->selection.thread_id));
-        view->selection.source_handle = view->snapshot.source_handle;
+    if (!source_focus(view, row->source_id)) {
+        memcpy(view->selection.thread_id, row->thread_id, sizeof(view->selection.thread_id));
+        view->selection.source_id = row->source_id;
         view->selection.revision = view->snapshot.revision;
         view->selection.row_number = index;
         view->selection.active = true;
         update_selection(view);
     }
-    dock_ble_locate_thread(id, view->snapshot.revision);
+    dock_ble_locate_thread(row->thread_id, row->source_id);
 }
 
 static void create_thread_row(threads_view_t *view, unsigned index)
@@ -471,6 +492,6 @@ void threads_app_refresh(threads_view_t *view, lv_obj_t *home_status)
     } else if (state->total > state->row_count) {
         lv_label_set_text_fmt(view->notice, "Showing %u of %u sessions", (unsigned)state->row_count, (unsigned)state->total);
     } else {
-        lv_label_set_text(view->notice, "Live via Bluetooth");
+        lv_label_set_text_fmt(view->notice, "%u server(s) online", (unsigned)state->source_count);
     }
 }

@@ -55,7 +55,7 @@ void dock_ble_set_reconnect_enabled(bool enabled);
 void dock_ble_open_pairing(void);
 bool dock_ble_forget_peer(const dock_ble_peer_id_t *id);
 void dock_ble_get_state(dock_ble_state_t *out);
-void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t revision);
+void dock_ble_locate_thread(const uint8_t id[DOCK_THREAD_ID_BYTES], uint32_t source_id);
 dock_locate_status_t dock_ble_get_locate_status(void);
 
 #ifdef __cplusplus

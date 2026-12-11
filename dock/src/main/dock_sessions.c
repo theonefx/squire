@@ -5,38 +5,75 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "host/ble_hs.h"
-#include "sdkconfig.h"
 
 enum {
     SNAPSHOT_HEADER_BYTES = 5,
     LEGACY_ROW_HEADER_BYTES = 8,
     LOCATE_ROW_HEADER_BYTES = 3 + DOCK_THREAD_ID_BYTES,
     SNAPSHOT_MAX_BYTES = SNAPSHOT_HEADER_BYTES +
-                         DOCK_SESSIONS_MAX_ROWS * (LOCATE_ROW_HEADER_BYTES + DOCK_SESSION_TITLE_BYTES),
+                         DOCK_SESSIONS_ROWS_PER_SOURCE * (LOCATE_ROW_HEADER_BYTES + DOCK_SESSION_TITLE_BYTES),
+    SNAPSHOT_TIMEOUT_US = 10000000,
 };
 
-static struct {
-    uint8_t pending[SNAPSHOT_MAX_BYTES];
-    dock_sessions_state_t parsed;
-    dock_sessions_state_t published;
-} *storage;
-static size_t expected_length;
-static size_t pending_length;
-static uint8_t pending_version;
-static int64_t last_write;
-static uint16_t sender = BLE_HS_CONN_HANDLE_NONE;
-static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-static struct {
-    bool used;
+typedef struct {
+    uint16_t total;
+    uint16_t unread;
+    uint8_t row_count;
+    dock_session_row_t rows[DOCK_SESSIONS_ROWS_PER_SOURCE];
+} server_snapshot_t;
+
+typedef struct {
+    uint32_t id;
     uint16_t handle;
-    uint8_t id[DOCK_THREAD_ID_BYTES];
-} focus_by_link[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
+    bool has_snapshot;
+    server_snapshot_t snapshot;
+    uint8_t pending[SNAPSHOT_MAX_BYTES];
+    uint8_t pending_version;
+    uint16_t expected_length;
+    uint16_t pending_length;
+    int64_t last_write;
+} session_source_t;
+
+static struct {
+    session_source_t sources[DOCK_SESSIONS_MAX_SOURCES];
+    server_snapshot_t parsed;
+    dock_sessions_state_t views[2];
+    dock_session_focus_t focus[DOCK_SESSIONS_MAX_SOURCES];
+} *storage;
+static dock_sessions_state_t *published;
+static dock_sessions_state_t *scratch;
+static uint32_t next_source_id;
+static uint32_t focus_revision;
+static StaticSemaphore_t lock_buffer;
+static SemaphoreHandle_t lock;
 
 void dock_sessions_init(void)
 {
     storage = heap_caps_calloc(1, sizeof(*storage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!storage) ESP_LOGE("dock_sessions", "Could not allocate session storage");
+    if (!storage) {
+        ESP_LOGE("dock_sessions", "Could not allocate session storage");
+        return;
+    }
+    lock = xSemaphoreCreateMutexStatic(&lock_buffer);
+    published = &storage->views[0];
+    scratch = &storage->views[1];
+}
+
+static session_source_t *find_source(uint16_t handle, bool create)
+{
+    session_source_t *unused = NULL;
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        session_source_t *source = &storage->sources[i];
+        if (source->id && source->handle == handle) return source;
+        if (!source->id && !unused) unused = source;
+    }
+    if (!create || !unused) return NULL;
+    if (++next_source_id == 0) ++next_source_id;
+    unused->id = next_source_id;
+    unused->handle = handle;
+    return unused;
 }
 
 static uint16_t read_u16(const uint8_t *bytes)
@@ -44,17 +81,18 @@ static uint16_t read_u16(const uint8_t *bytes)
     return bytes[0] | (uint16_t)bytes[1] << 8;
 }
 
-static bool parse_snapshot(const uint8_t *bytes, size_t length)
+static bool parse_snapshot(const session_source_t *source, size_t length)
 {
-    dock_sessions_state_t *parsed = &storage->parsed;
+    const uint8_t *bytes = source->pending;
+    server_snapshot_t *parsed = &storage->parsed;
     parsed->total = read_u16(bytes);
     parsed->unread = read_u16(bytes + 2);
     parsed->row_count = bytes[4];
     if (parsed->unread > parsed->total || parsed->row_count > parsed->total ||
-        parsed->row_count > DOCK_SESSIONS_MAX_ROWS) return false;
+        parsed->row_count > DOCK_SESSIONS_ROWS_PER_SOURCE) return false;
 
     size_t offset = SNAPSHOT_HEADER_BYTES;
-    size_t header = pending_version == 2 ? LOCATE_ROW_HEADER_BYTES : LEGACY_ROW_HEADER_BYTES;
+    size_t header = source->pending_version == 2 ? LOCATE_ROW_HEADER_BYTES : LEGACY_ROW_HEADER_BYTES;
     for (unsigned i = 0; i < parsed->row_count; ++i) {
         if (length - offset < header) return false;
         const uint8_t *row = bytes + offset;
@@ -65,9 +103,10 @@ static bool parse_snapshot(const uint8_t *bytes, size_t length)
             memchr(row + header, '\0', title_length)) return false;
 
         dock_session_row_t *out = &parsed->rows[i];
+        out->source_id = source->id;
         out->status = row[0];
         out->read_state = row[1];
-        if (pending_version == 2) memcpy(out->thread_id, row + 3, sizeof(out->thread_id));
+        if (source->pending_version == 2) memcpy(out->thread_id, row + 3, sizeof(out->thread_id));
         else memset(out->thread_id, 0, sizeof(out->thread_id));
         memcpy(out->title, row + header, title_length);
         out->title[title_length] = '\0';
@@ -76,98 +115,153 @@ static bool parse_snapshot(const uint8_t *bytes, size_t length)
     return offset == length;
 }
 
+static uint16_t add_count(uint16_t previous, uint16_t next)
+{
+    uint32_t total = (uint32_t)previous + next;
+    return total > UINT16_MAX ? UINT16_MAX : total;
+}
+
+static void publish_sessions(void)
+{
+    scratch->total = 0;
+    scratch->unread = 0;
+    scratch->source_count = 0;
+    scratch->row_count = 0;
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        const session_source_t *source = &storage->sources[i];
+        if (!source->has_snapshot) continue;
+        ++scratch->source_count;
+        scratch->total = add_count(scratch->total, source->snapshot.total);
+        scratch->unread = add_count(scratch->unread, source->snapshot.unread);
+    }
+
+    if (!scratch->source_count) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+        if (published->online) {
+            published->online = false;
+            published->source_count = 0;
+            ++published->revision;
+        }
+        xSemaphoreGive(lock);
+        return;
+    }
+
+    // 快照只有各自的排序。先合并未读，再按各服务器的行序交错取出。
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned row = 0; row < DOCK_SESSIONS_ROWS_PER_SOURCE; ++row) {
+            for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+                const session_source_t *source = &storage->sources[i];
+                if (!source->has_snapshot || row >= source->snapshot.row_count) continue;
+                const dock_session_row_t *item = &source->snapshot.rows[row];
+                if ((item->read_state == THREAD_UNREAD) == (pass == 0)) {
+                    scratch->rows[scratch->row_count++] = *item;
+                }
+            }
+        }
+    }
+
+    scratch->received = true;
+    scratch->online = true;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    scratch->revision = published->revision + 1;
+    dock_sessions_state_t *previous = published;
+    published = scratch;
+    scratch = previous;
+    xSemaphoreGive(lock);
+}
+
 int dock_sessions_write(uint16_t handle, const uint8_t *packet, size_t length)
 {
     if (!storage) return BLE_ATT_ERR_INSUFFICIENT_RES;
     if (length < 2) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     int64_t now = esp_timer_get_time();
-    if (sender != BLE_HS_CONN_HANDLE_NONE && now - last_write > 10000000) {
-        sender = BLE_HS_CONN_HANDLE_NONE;
-    }
+
     if (packet[0] == 1) {
         if (length != 4 || (packet[1] != 1 && packet[1] != 2)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-        if (sender != BLE_HS_CONN_HANDLE_NONE && sender != handle) return BLE_ATT_ERR_INSUFFICIENT_RES;
-        size_t size = read_u16(packet + 2);
-        if (size < SNAPSHOT_HEADER_BYTES || size > sizeof(storage->pending)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-        sender = handle;
-        pending_version = packet[1];
-        expected_length = size;
-        pending_length = 0;
-        last_write = now;
+        uint16_t size = read_u16(packet + 2);
+        if (size < SNAPSHOT_HEADER_BYTES || size > SNAPSHOT_MAX_BYTES) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        session_source_t *source = find_source(handle, true);
+        if (!source) return BLE_ATT_ERR_INSUFFICIENT_RES;
+        source->expected_length = size;
+        source->pending_length = 0;
+        source->pending_version = packet[1];
+        source->last_write = now;
         return 0;
     }
-    if (packet[0] != 2 || sender != handle) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+
+    session_source_t *source = find_source(handle, false);
+    if (packet[0] != 2 || !source || !source->expected_length) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    if (now - source->last_write > SNAPSHOT_TIMEOUT_US) {
+        source->expected_length = 0;
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
     size_t chunk_length = length - 1;
-    if (chunk_length > expected_length - pending_length) {
-        sender = BLE_HS_CONN_HANDLE_NONE;
+    if (chunk_length > (size_t)(source->expected_length - source->pending_length)) {
+        source->expected_length = 0;
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
-    memcpy(storage->pending + pending_length, packet + 1, chunk_length);
-    pending_length += chunk_length;
-    last_write = now;
-    if (pending_length < expected_length) return 0;
+    memcpy(source->pending + source->pending_length, packet + 1, chunk_length);
+    source->pending_length += chunk_length;
+    source->last_write = now;
+    if (source->pending_length < source->expected_length) return 0;
 
-    sender = BLE_HS_CONN_HANDLE_NONE;
-    if (!parse_snapshot(storage->pending, expected_length)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-    storage->parsed.source_handle = handle;
-    storage->parsed.received = true;
-    storage->parsed.online = true;
-    portENTER_CRITICAL(&lock);
-    storage->parsed.revision = storage->published.revision + 1;
-    storage->published = storage->parsed;
-    portEXIT_CRITICAL(&lock);
-    ESP_LOGI("dock_sessions", "Session snapshot applied: %u sessions, %u unread",
-             (unsigned)storage->parsed.total, (unsigned)storage->parsed.unread);
+    source->expected_length = 0;
+    if (!parse_snapshot(source, source->pending_length)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    source->snapshot = storage->parsed;
+    source->has_snapshot = true;
+    publish_sessions();
+    ESP_LOGI("dock_sessions", "Combined session snapshot: %u server(s), %u sessions, %u unread",
+             (unsigned)published->source_count, (unsigned)published->total, (unsigned)published->unread);
     return 0;
 }
 
 void dock_sessions_disconnect(uint16_t handle)
 {
-    if (sender == handle || handle == BLE_HS_CONN_HANDLE_NONE) sender = BLE_HS_CONN_HANDLE_NONE;
-    portENTER_CRITICAL(&lock);
-    for (unsigned i = 0; i < CONFIG_BT_NIMBLE_MAX_CONNECTIONS; ++i) {
-        if (focus_by_link[i].handle == handle || handle == BLE_HS_CONN_HANDLE_NONE) focus_by_link[i].used = false;
+    if (!storage) return;
+    bool had_snapshot = false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        session_source_t *source = &storage->sources[i];
+        if (!source->id || (source->handle != handle && handle != BLE_HS_CONN_HANDLE_NONE)) continue;
+        had_snapshot |= source->has_snapshot;
+        source->has_snapshot = false;
+        source->expected_length = 0;
+        source->id = 0;
+        if (storage->focus[i].source_id) {
+            storage->focus[i].source_id = 0;
+            ++focus_revision;
+        }
     }
-    if (storage && storage->published.online &&
-        (storage->published.source_handle == handle || handle == BLE_HS_CONN_HANDLE_NONE)) {
-        storage->published.online = false;
-        ++storage->published.revision;
-    }
-    portEXIT_CRITICAL(&lock);
+    xSemaphoreGive(lock);
+    if (had_snapshot) publish_sessions();
 }
 
 void dock_sessions_set_focus(uint16_t handle, const uint8_t id[DOCK_THREAD_ID_BYTES])
 {
-    int slot = -1;
-    portENTER_CRITICAL(&lock);
-    for (int i = 0; i < CONFIG_BT_NIMBLE_MAX_CONNECTIONS; ++i) {
-        if (focus_by_link[i].used && focus_by_link[i].handle == handle) {
-            slot = i;
-            break;
-        }
-        if (!focus_by_link[i].used && slot < 0) slot = i;
+    if (!storage) return;
+    session_source_t *source = find_source(handle, true);
+    if (!source) return;
+    dock_session_focus_t *focus = &storage->focus[source - storage->sources];
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (focus->source_id != source->id || memcmp(focus->thread_id, id, sizeof(focus->thread_id))) {
+        focus->source_id = source->id;
+        focus->revision = ++focus_revision;
+        memcpy(focus->thread_id, id, sizeof(focus->thread_id));
     }
-    if (slot >= 0) {
-        focus_by_link[slot].used = true;
-        focus_by_link[slot].handle = handle;
-        memcpy(focus_by_link[slot].id, id, DOCK_THREAD_ID_BYTES);
-    }
-    portEXIT_CRITICAL(&lock);
+    xSemaphoreGive(lock);
 }
 
-bool dock_sessions_read_focus(uint16_t source, uint8_t id[DOCK_THREAD_ID_BYTES])
+bool dock_sessions_read_focus(dock_session_focus_t out[DOCK_SESSIONS_MAX_SOURCES], uint32_t *revision)
 {
-    bool found = false;
-    portENTER_CRITICAL(&lock);
-    for (unsigned i = 0; i < CONFIG_BT_NIMBLE_MAX_CONNECTIONS; ++i) {
-        if (focus_by_link[i].used && focus_by_link[i].handle == source) {
-            memcpy(id, focus_by_link[i].id, DOCK_THREAD_ID_BYTES);
-            found = true;
-            break;
-        }
+    if (!storage) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool changed = *revision != focus_revision;
+    if (changed) {
+        memcpy(out, storage->focus, sizeof(storage->focus));
+        *revision = focus_revision;
     }
-    portEXIT_CRITICAL(&lock);
-    return found;
+    xSemaphoreGive(lock);
+    return changed;
 }
 
 bool dock_sessions_read(dock_sessions_state_t *out, uint32_t revision)
@@ -177,25 +271,33 @@ bool dock_sessions_read(dock_sessions_state_t *out, uint32_t revision)
         memset(out, 0, sizeof(*out));
         return true;
     }
-    portENTER_CRITICAL(&lock);
-    bool changed = storage->published.revision != revision;
-    if (changed) *out = storage->published;
-    portEXIT_CRITICAL(&lock);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool changed = published->revision != revision;
+    if (changed) *out = *published;
+    xSemaphoreGive(lock);
     return changed;
 }
 
 bool dock_sessions_has_unread(void)
 {
     if (!storage) return false;
-    portENTER_CRITICAL(&lock);
-    bool unread = storage->published.unread > 0;
-    portEXIT_CRITICAL(&lock);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool unread = published->unread > 0;
+    xSemaphoreGive(lock);
     return unread;
 }
 
-// 只由 NimBLE 任务调用，按快照版本将点击送回发布这份列表的主机。
-uint16_t dock_sessions_publisher(uint32_t revision)
+// 连接句柄可能重用。只将点击发给原连接实例，且该会话仍在该服务器的快照中。
+uint16_t dock_sessions_publisher(uint32_t source_id, const uint8_t id[DOCK_THREAD_ID_BYTES])
 {
-    return storage && storage->published.online && storage->published.revision == revision
-        ? storage->published.source_handle : BLE_HS_CONN_HANDLE_NONE;
+    if (!storage || !source_id) return BLE_HS_CONN_HANDLE_NONE;
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        const session_source_t *source = &storage->sources[i];
+        if (source->id != source_id || !source->has_snapshot) continue;
+        for (unsigned row = 0; row < source->snapshot.row_count; ++row) {
+            if (memcmp(source->snapshot.rows[row].thread_id, id, DOCK_THREAD_ID_BYTES) == 0) return source->handle;
+        }
+        break;
+    }
+    return BLE_HS_CONN_HANDLE_NONE;
 }

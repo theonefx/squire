@@ -3,6 +3,7 @@
 #include "bluetooth_view.h"
 #include "dock_ble.h"
 #include "esp_brookesia.hpp"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "threads_app.h"
 #include "ui.h"
@@ -46,6 +47,14 @@ public:
 
     bool run() override
     {
+        if (!threads_view_) {
+            threads_view_ = static_cast<threads_view_t *>(
+                heap_caps_calloc(1, sizeof(threads_view_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!threads_view_) {
+                ESP_LOGE("dock", "Could not allocate the combined session view");
+                return false;
+            }
+        }
         lv_obj_t *screen = lv_screen_active();
         dock_ui_background(screen);
         home_ = dock_ui_block(screen, 0, 0, 480, 480, 0, DOCK_BG);
@@ -66,7 +75,7 @@ public:
             auto *app = static_cast<ThreadsApp *>(lv_event_get_user_data(event));
             app->show_page(app->bluetooth_);
         }, this, &sessions_status_);
-        threads_app_build(&threads_view_, sessions_);
+        threads_app_build(threads_view_, sessions_);
         bluetooth_view_build(&bluetooth_view_, bluetooth_);
         enable_swipe_back(sessions_);
         enable_swipe_back(bluetooth_);
@@ -101,7 +110,7 @@ public:
     {
         dock_ble_set_reconnect_enabled(false);
         cancel_swipe();
-        threads_app_set_visible(&threads_view_, false);
+        threads_app_set_visible(threads_view_, false);
         if (bluetooth_timer_) lv_timer_pause(bluetooth_timer_);
         return true;
     }
@@ -109,7 +118,7 @@ public:
     bool resume() override
     {
         dock_ble_set_reconnect_enabled(true);
-        threads_app_set_visible(&threads_view_, current_ == sessions_);
+        threads_app_set_visible(threads_view_, current_ == sessions_);
         refresh();
         if (bluetooth_timer_) lv_timer_resume(bluetooth_timer_);
         return true;
@@ -119,7 +128,7 @@ public:
     {
         dock_ble_set_reconnect_enabled(false);
         cancel_swipe();
-        if (sessions_) threads_app_set_visible(&threads_view_, false);
+        if (sessions_) threads_app_set_visible(threads_view_, false);
         if (bluetooth_timer_) lv_timer_delete(bluetooth_timer_);
         bluetooth_timer_ = nullptr;
         home_ = nullptr;
@@ -225,14 +234,14 @@ private:
         lv_obj_add_flag(current_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
         current_ = page;
-        threads_app_set_visible(&threads_view_, page == sessions_);
+        threads_app_set_visible(threads_view_, page == sessions_);
         refresh();
     }
 
     void refresh()
     {
         bluetooth_view_update(&bluetooth_view_, home_status_);
-        threads_app_refresh(&threads_view_, sessions_status_);
+        threads_app_refresh(threads_view_, sessions_status_);
     }
 
     lv_obj_t *home_ = nullptr;
@@ -248,7 +257,7 @@ private:
     lv_obj_t *sessions_status_ = nullptr;
     lv_timer_t *bluetooth_timer_ = nullptr;
     bluetooth_view_t bluetooth_view_{};
-    threads_view_t threads_view_{};
+    threads_view_t *threads_view_ = nullptr;
 };
 
 }  // namespace

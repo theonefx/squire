@@ -14,6 +14,7 @@ enum {
     DOCK_SESSIONS_MAX_ROWS = 32 * DOCK_SESSIONS_MAX_SOURCES,
     DOCK_SESSION_TITLE_BYTES = 96,
     DOCK_THREAD_ID_BYTES = 16,
+    DOCK_SERVER_NAME_BYTES = 24,
 };
 
 typedef enum { THREAD_IDLE, THREAD_ACTIVE, THREAD_ERROR } dock_thread_status_t;
@@ -30,6 +31,11 @@ typedef struct {
 } dock_session_row_t;
 
 typedef struct {
+    uint32_t id;
+    char name[DOCK_SERVER_NAME_BYTES + 1];
+} dock_session_source_t;
+
+typedef struct {
     uint32_t revision;
     bool received;
     bool online;
@@ -37,6 +43,7 @@ typedef struct {
     uint16_t unread;
     uint16_t row_count;
     uint8_t source_count;
+    dock_session_source_t sources[DOCK_SESSIONS_MAX_SOURCES];
     dock_session_row_t rows[DOCK_SESSIONS_MAX_ROWS];
 } dock_sessions_state_t;
 
@@ -50,6 +57,8 @@ typedef struct {
 void dock_sessions_init(void);
 int dock_sessions_write(uint16_t handle, const uint8_t *packet, size_t length);
 void dock_sessions_disconnect(uint16_t handle);
+void dock_sessions_set_source_name(uint16_t handle, const char *name);
+const char *dock_sessions_source_name(const dock_sessions_state_t *state, uint32_t source_id);
 bool dock_sessions_read(dock_sessions_state_t *out, uint32_t revision);
 bool dock_sessions_has_unread(void);
 uint16_t dock_sessions_publisher(uint32_t source_id, const uint8_t id[DOCK_THREAD_ID_BYTES]);

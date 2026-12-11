@@ -2,7 +2,9 @@ import { createServer } from "node:http";
 import type { ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { startCodexAppServerListener } from "./codex-app-server.ts";
+import type { CodexAppServerConnection } from "./codex-app-server.ts";
 import { CodexEvents } from "./codex-events.ts";
+import { loadServerConfig, resolveSpeechRecognitionEngine } from "./config.ts";
 import { createDockBluetooth } from "./dock-bluetooth.ts";
 import { encodeDockSessions } from "./dock-sessions.ts";
 import { focusedTmuxThread, locateTmuxThread } from "./dock-tmux.ts";
@@ -12,6 +14,9 @@ const port = Number(process.env.PORT ?? "3000");
 const codexEvents = new CodexEvents();
 const subscribers = new Map<ServerResponse, boolean>();
 const dashboard = await readFile(new URL("../public/index.html", import.meta.url));
+const config = await loadServerConfig();
+const speechRecognition = resolveSpeechRecognitionEngine(config.speechRecognition.engine);
+let codexConnection: CodexAppServerConnection | undefined;
 
 function publish(type: string, payload: object): void {
   const frame = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -22,7 +27,19 @@ function publish(type: string, payload: object): void {
 }
 
 const dockBluetooth = createDockBluetooth((state) => publish("dock-bluetooth", state),
-  (threadId) => locateTmuxThread(threadId, codexEvents.listThreads()));
+  (threadId) => locateTmuxThread(threadId, codexEvents.listThreads()),
+  ({ pcm, sampleRate, token, timing }) => console.log("收到 Dock 录音", {
+    token, audioMs: pcm.length * 1000 / (sampleRate * 2), ...timing,
+  }), speechRecognition, async ({ threadId, token, text }) => {
+    try {
+      if (!codexConnection) throw new Error("请用 CODEX_APP_SERVER=1 启动 Server");
+      const id = await codexConnection.queuePrompt(threadId, text);
+      console.log(`Dock 语音已排队 [${token}] ${id}`);
+    } catch (error) {
+      console.warn(`Dock 语音未确认排队 [${token}]`, error instanceof Error ? error.message : error);
+      throw error;
+    }
+  });
 let dockSnapshotTimer: ReturnType<typeof setTimeout> | undefined;
 
 codexEvents.on("turn-completed", (event) => {
@@ -137,6 +154,7 @@ server.listen(port, host, () => {
   }
 
   dockBluetooth.setSessions(encodeDockSessions(codexEvents.snapshotThreads()));
+  console.log("语音识别引擎", speechRecognition);
   dockBluetooth.start();
   let readingFocus = false;
   const focusTimer = setInterval(() => {
@@ -145,12 +163,12 @@ server.listen(port, host, () => {
     void focusedTmuxThread(codexEvents.listThreads()).then((threadId) => dockBluetooth.setFocus(threadId))
       .finally(() => { readingFocus = false; });
   }, 500);
-  const stop = process.env.CODEX_APP_SERVER === "1"
+  codexConnection = process.env.CODEX_APP_SERVER === "1"
     ? startCodexAppServerListener(codexEvents, process.env.CODEX_APP_SERVER_SOCKET)
     : undefined;
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
-      stop?.();
+      codexConnection?.stop();
       clearTimeout(dockSnapshotTimer);
       clearInterval(focusTimer);
       dockBluetooth.stop();

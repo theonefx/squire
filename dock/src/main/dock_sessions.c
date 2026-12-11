@@ -32,6 +32,7 @@ typedef struct {
     uint32_t id;
     uint16_t handle;
     bool has_snapshot;
+    char name[DOCK_SERVER_NAME_BYTES + 1];
     server_snapshot_t snapshot;
     uint8_t pending[SNAPSHOT_MAX_BYTES];
     uint8_t pending_version;
@@ -78,6 +79,7 @@ static session_source_t *find_source(uint16_t handle, bool create)
     if (++next_source_id == 0) ++next_source_id;
     unused->id = next_source_id;
     unused->handle = handle;
+    unused->name[0] = '\0';
     return unused;
 }
 
@@ -152,11 +154,14 @@ static void publish_sessions(void)
     scratch->total = 0;
     scratch->unread = 0;
     scratch->source_count = 0;
+    memset(scratch->sources, 0, sizeof(scratch->sources));
     size_t candidate_count = 0;
     for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
         const session_source_t *source = &storage->sources[i];
         if (!source->has_snapshot) continue;
-        ++scratch->source_count;
+        dock_session_source_t *entry = &scratch->sources[scratch->source_count++];
+        entry->id = source->id;
+        memcpy(entry->name, source->name, sizeof(entry->name));
         scratch->total = add_count(scratch->total, source->snapshot.total);
         scratch->unread = add_count(scratch->unread, source->snapshot.unread);
         for (unsigned row = 0; row < source->snapshot.row_count; ++row) {
@@ -189,6 +194,25 @@ static void publish_sessions(void)
     published = scratch;
     scratch = previous;
     xSemaphoreGive(lock);
+}
+
+void dock_sessions_set_source_name(uint16_t handle, const char *name)
+{
+    if (!storage) return;
+    session_source_t *source = find_source(handle, true);
+    if (!source || strcmp(source->name, name) == 0) return;
+    strlcpy(source->name, name, sizeof(source->name));
+    if (source->has_snapshot) publish_sessions();
+}
+
+const char *dock_sessions_source_name(const dock_sessions_state_t *state, uint32_t source_id)
+{
+    if (!source_id) return NULL;
+    for (unsigned i = 0; i < DOCK_SESSIONS_MAX_SOURCES; ++i) {
+        const dock_session_source_t *source = &state->sources[i];
+        if (source->id == source_id && source->name[0]) return source->name;
+    }
+    return NULL;
 }
 
 int dock_sessions_write(uint16_t handle, const uint8_t *packet, size_t length)

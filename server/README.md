@@ -43,6 +43,24 @@ Server 在 macOS 上启动时会自动运行本机蓝牙连接器。首次启动
 
 连接后，Server 将当前开启的 Codex 会话推送到 dock 的 `Session status`，有变化时自动更新。用下文的 `CODEX_APP_SERVER=1` 启动，可接入共享 App Server 的实时会话。旧版 dock 固件需要升级才能接收会话快照。
 
+## 配置语音识别
+
+Server 启动时读取 `~/.square/config.json`。首次启动时会创建默认配置。
+
+```json
+{
+  "speechRecognition": {
+    "engine": "auto"
+  }
+}
+```
+
+- `auto` 在 macOS 上选择系统语音识别，其他平台关闭语音转写。
+- `macos` 显式选择 macOS 26 的 SpeechTranscriber。需要 Xcode 26 Command Line Tools，首次转写会按需下载简体中文模型。
+- `off` 关闭转写，Server 仍接收并确认 Dock 录音。
+
+修改配置后重启 Server。启用 macOS 引擎时，在会话详情页按住 K3 录音并松手，Server 会在本地转写，并在终端打印 `Dock 语音转写 [录音标识] …`。支持预览的 Dock 显示转写文本，按 K3 确认，按 K2 取消。以 `CODEX_APP_SERVER=1` 启动时，确认的文本会作为用户消息排入录音时选中的 Codex 会话。共享 App Server 调度已加载的会话，CLI 可在同一会话中看到提示词和回复。
+
 ## 接收 Codex 事件
 
 连接本机已运行的 Codex App Server，在 `server/` 下执行：

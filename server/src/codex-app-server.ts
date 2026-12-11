@@ -1,16 +1,23 @@
+import { randomUUID } from "node:crypto";
 import { connect as connectSocket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { CodexEvents, record } from "./codex-events.ts";
 
-export function startCodexAppServerListener(events: CodexEvents, socketPath?: string): () => void {
+export type CodexAppServerConnection = {
+  queuePrompt(threadId: string, text: string): Promise<string>;
+  stop(): void;
+};
+
+export function startCodexAppServerListener(events: CodexEvents, socketPath?: string): CodexAppServerConnection {
   const path = socketPath ?? join(process.env.CODEX_HOME ?? join(homedir(), ".codex"),
     "app-server-control", "app-server-control.sock");
   const startedAt = Math.floor(Date.now() / 1000);
   let stopped = false;
   let retry: NodeJS.Timeout | undefined;
   let connection: WebSocket;
+  let queuePrompt: CodexAppServerConnection["queuePrompt"];
 
   function connect(): WebSocket {
     events.resetReadStates();
@@ -22,10 +29,38 @@ export function startCodexAppServerListener(events: CodexEvents, socketPath?: st
     type TurnLookup = { threadId: string; readRevision?: string; readAt?: number; cursors: Set<string> };
     const turnRequests = new Map<number, TurnLookup>();
     const nameRequests = new Map<number, string>();
+    const queueRequests = new Map<number, {
+      timer: ReturnType<typeof setTimeout>;
+      resolve: (id: string) => void;
+      reject: (error: Error) => void;
+    }>();
     let nextId = 3;
     let ready = false;
 
     const send = (message: object) => ws.send(JSON.stringify(message));
+    queuePrompt = (threadId, text) => {
+      if (!ready || ws.readyState !== WebSocket.OPEN) {
+        return Promise.reject(new Error("Codex App Server 未连接"));
+      }
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          queueRequests.delete(id);
+          reject(new Error("排队结果未知，等待 App Server 回执超时"));
+        }, 8000);
+        queueRequests.set(id, { timer, resolve, reject });
+        try {
+          send({
+            id, method: "thread/queue/add",
+            params: { threadId, clientUserMessageId: randomUUID(), input: [{ type: "text", text }] },
+          });
+        } catch {
+          clearTimeout(timer);
+          queueRequests.delete(id);
+          reject(new Error("无法发送排队请求"));
+        }
+      });
+    };
 
     // 只读加载会话元数据及已读状态基线。
     const list = (cursor?: string) => send({
@@ -65,6 +100,12 @@ export function startCodexAppServerListener(events: CodexEvents, socketPath?: st
     // 连接错误由 close 统一处理，避免重复重连。
     ws.on("error", () => {});
     ws.once("close", () => {
+      ready = false;
+      for (const request of queueRequests.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error("排队结果未知，App Server 连接断开"));
+      }
+      queueRequests.clear();
       events.off("turn-completed", onTurnCompleted);
       if (!stopped) {
         console.warn("Codex App Server 未连接，5 秒后重试");
@@ -105,6 +146,17 @@ export function startCodexAppServerListener(events: CodexEvents, socketPath?: st
           list(cursor);
         }
       } else if (typeof message.id === "number") {
+        const queued = queueRequests.get(message.id);
+        if (queued) {
+          queueRequests.delete(message.id);
+          clearTimeout(queued.timer);
+          const id = record(record(message.result)?.queuedSubmission)?.id;
+          const code = record(message.error)?.code;
+          if (typeof id === "string" && id) queued.resolve(id);
+          else if (typeof code === "number") queued.reject(new Error(`App Server 拒绝排队（${code}）`));
+          else queued.reject(new Error("App Server 未返回排队回执"));
+          return;
+        }
         const nameThread = nameRequests.get(message.id);
         if (nameThread !== undefined) {
           nameRequests.delete(message.id);
@@ -170,9 +222,12 @@ export function startCodexAppServerListener(events: CodexEvents, socketPath?: st
   }
 
   connection = connect();
-  return () => {
-    stopped = true;
-    clearTimeout(retry);
-    connection.terminate();
+  return {
+    queuePrompt: (threadId, text) => queuePrompt(threadId, text),
+    stop() {
+      stopped = true;
+      clearTimeout(retry);
+      connection.terminate();
+    },
   };
 }

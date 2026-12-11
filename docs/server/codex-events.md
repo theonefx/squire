@@ -11,6 +11,8 @@ Squire Server 在本机 上接收两种事件，并用 `threadId` 关联同一�
 
 App Server 监听器通过本地 Unix 套接字上的 WebSocket 连接现有进程，初始化时开启 `experimentalApi`，并通过 `thread/list` 分页加载会话快照。服务在观察到未读变成已读时发出 `thread-read`。断线重连后会以该快照校准当前标记，离线期间的事件不会补发。客户端只有实际写入同一个 App Server 的已读状态，服务才会观察到已读变化。
 
+Server 将语音转写关联到录音时的 Thread UUID，并回传给 Dock 预览。用户在 Dock 确认后，Server 消耗一次确认并通过同一连接调用 `thread/queue/add`。App Server 按队列调度已加载的空闲会话，运行中的会话在可用后继续。排队回执表示接收成功，回合开始和结束仍以 App Server 事件为准。超时或断线导致结果未知时，Server 记录状态，保留一次提交语义。
+
 对于其他客户端的会话，服务收到状态广播后，用 `thread/turns/list` 查询回合元数据，并根据完成时间和 `completed` 状态确认新结果。查询使用 `itemsView: notLoaded`，省略对话内容。这个路径覆盖会广播已读状态的持久化会话。各 tmux pane 可以用 `codex --remote unix://` 连接同一个 App Server。
 
 普通 Codex CLI 回合通知使用本地 `POST /codex/notify`，请求体为 `{"type":"agent-turn-complete","thread-id":"…","turn-id":"…"}`。成功接收和重复通知均返回 `204`，未知事件或无效数据返回 `400`，超过 64 KiB 返回 `413`。App Server 与 CLI 的完成事件按同一对会话、回合 ID 在进程内去重。状态和去重记录均存于内存。常规日志只记录收到的事件类型。

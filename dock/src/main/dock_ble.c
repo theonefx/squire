@@ -2,7 +2,9 @@
 #include "dock_sessions.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -37,6 +39,15 @@ static const ble_uuid128_t locate_uuid = BLE_UUID128_INIT(
 static const ble_uuid128_t focus_uuid = BLE_UUID128_INIT(
     0xd6, 0x52, 0xf6, 0x4d, 0xc6, 0xfe, 0xc7, 0x8c,
     0x2d, 0x4d, 0xda, 0xf8, 0xea, 0xa5, 0x3a, 0xed);
+static const ble_uuid128_t voice_uuid = BLE_UUID128_INIT(
+    0xd8, 0x11, 0x8a, 0xcf, 0x17, 0x54, 0x97, 0xaa,
+    0x80, 0x4b, 0xd1, 0x7c, 0x9a, 0x3d, 0xdd, 0xaa);
+static const ble_uuid128_t voice_data_uuid = BLE_UUID128_INIT(
+    0x53, 0xef, 0x2d, 0x2a, 0xa8, 0x9a, 0x38, 0x80,
+    0xde, 0x47, 0x84, 0x5f, 0x06, 0x4b, 0xa8, 0xc3);
+static const ble_uuid128_t voice_review_uuid = BLE_UUID128_INIT(
+    0x27, 0x7a, 0x47, 0x82, 0x86, 0xf9, 0x45, 0xaf,
+    0xed, 0x40, 0x24, 0x60, 0x18, 0xf0, 0x97, 0xde);
 
 // 连接和绑定由 NimBLE 任务管理，界面只读取状态副本。
 static uint16_t links[DOCK_BLE_MAX_LINKS];
@@ -52,12 +63,61 @@ static struct ble_npl_event open_event;
 static struct ble_npl_event forget_event;
 static struct ble_npl_event advertise_event;
 static struct ble_npl_event locate_event;
+static struct ble_npl_event voice_event;
+static struct ble_npl_event review_event;
 static struct ble_npl_callout pairing_timeout;
+static struct ble_npl_callout voice_timeout;
+static struct ble_npl_callout voice_retry;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static dock_ble_state_t state = {.passkey = -1};
 static dock_ble_peer_id_t forget_target;
 static bool forget_pending;
 static uint16_t locate_value_handle;
+static uint16_t voice_value_handle;
+static uint16_t voice_data_handle;
+static uint16_t voice_review_handle;
+static uint16_t locate_indicating = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t voice_indicating = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t review_indicating = BLE_HS_CONN_HANDLE_NONE;
+static bool voice_event_scheduled;
+static bool review_event_scheduled;
+static bool voice_subscribed[DOCK_BLE_MAX_LINKS];
+static bool voice_data_subscribed[DOCK_BLE_MAX_LINKS];
+static struct {
+    const uint8_t *adpcm;
+    size_t size;
+    size_t offset;
+    size_t confirmed;
+    size_t confirmed_at_release;
+    int64_t released_at;
+    int64_t audio_confirmed_at;
+    int64_t end_sent_at;
+    uint8_t id[DOCK_THREAD_ID_BYTES];
+    uint8_t token[4];
+    uint32_t source_id;
+    uint16_t handle;
+    unsigned header_parts;
+    dock_voice_action_t action;
+    bool terminal_sent;
+    bool timing_sent;
+    bool fast;
+    bool awaiting_batch;
+    unsigned stalled_batches;
+    bool review_allowed;
+    dock_voice_delivery_t status;
+} voice;
+static struct {
+    char *text;
+    uint32_t revision;
+    dock_voice_review_status_t status;
+    uint8_t token[4];
+    uint16_t handle;
+    uint16_t expected;
+    uint16_t written;
+    bool decision_pending;
+    bool decision_send;
+    int64_t decision_at;
+} review;
 static struct {
     uint8_t id[DOCK_THREAD_ID_BYTES];
     uint32_t source_id;
@@ -80,6 +140,378 @@ static bool is_bonded(const ble_addr_t *peer)
 static bool is_online(const struct ble_gap_conn_desc *conn)
 {
     return conn->sec_state.encrypted && conn->sec_state.authenticated && is_bonded(&conn->peer_id_addr);
+}
+
+// 调用方持有 state_lock。
+static void set_review_status(dock_voice_review_status_t status)
+{
+    review.status = status;
+    ++review.revision;
+}
+
+static void schedule_review_decision(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    const bool enqueue = review.decision_pending && !review_event_scheduled;
+    if (enqueue) review_event_scheduled = true;
+    portEXIT_CRITICAL(&state_lock);
+    if (enqueue) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &review_event);
+}
+
+dock_voice_review_status_t dock_ble_voice_review_status(void)
+{
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    if (review.status == DOCK_REVIEW_SUBMITTING && now - review.decision_at >= 15000000) {
+        review.decision_pending = false;
+        set_review_status(DOCK_REVIEW_QUEUE_FAILED);
+    }
+    const dock_voice_review_status_t status = review.status;
+    portEXIT_CRITICAL(&state_lock);
+    return status;
+}
+
+bool dock_ble_read_voice_review(dock_voice_review_t *out, uint32_t revision)
+{
+    portENTER_CRITICAL(&state_lock);
+    const bool changed = review.revision != revision;
+    if (changed) {
+        out->status = review.status;
+        out->revision = review.revision;
+        if (out->status == DOCK_REVIEW_READY) memcpy(out->text, review.text, review.written + 1);
+        else out->text[0] = '\0';
+    }
+    portEXIT_CRITICAL(&state_lock);
+    return changed;
+}
+
+bool dock_ble_voice_decide(bool send)
+{
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    const bool allowed = review.status == DOCK_REVIEW_READY || (!send && review.status == DOCK_REVIEW_WAITING);
+    if (allowed) {
+        review.decision_pending = true;
+        review.decision_send = send;
+        review.decision_at = now;
+        set_review_status(send ? DOCK_REVIEW_SUBMITTING : DOCK_REVIEW_CANCELLED);
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (allowed) schedule_review_decision();
+    return allowed;
+}
+
+void dock_ble_voice_leave_review(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    voice.review_allowed = false;
+    portEXIT_CRITICAL(&state_lock);
+    dock_ble_voice_decide(false);
+}
+
+static void send_review_decision(struct ble_npl_event *event)
+{
+    uint8_t packet[5];
+    portENTER_CRITICAL(&state_lock);
+    review_event_scheduled = false;
+    const uint16_t handle = review.handle;
+    const bool send = review.decision_send;
+    const bool ready_to_send = review.decision_pending && locate_indicating != handle &&
+                               voice_indicating != handle && review_indicating == BLE_HS_CONN_HANDLE_NONE;
+    if (ready_to_send) {
+        memcpy(packet, review.token, sizeof(review.token));
+        packet[4] = send;
+        review.decision_pending = false;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (!ready_to_send) return;
+
+    struct ble_gap_conn_desc conn;
+    if (!ble_gap_conn_find(handle, &conn) && is_online(&conn)) {
+        struct os_mbuf *value = ble_hs_mbuf_from_flat(packet, sizeof(packet));
+        if (value) {
+            review_indicating = handle;
+            if (!ble_gatts_indicate_custom(handle, voice_review_handle, value)) return;
+        }
+    }
+    if (send) {
+        portENTER_CRITICAL(&state_lock);
+        if (review.status == DOCK_REVIEW_SUBMITTING) set_review_status(DOCK_REVIEW_QUEUE_FAILED);
+        portEXIT_CRITICAL(&state_lock);
+    }
+}
+
+static void disconnect_review(uint16_t handle)
+{
+    portENTER_CRITICAL(&state_lock);
+    if (review.handle == handle || handle == BLE_HS_CONN_HANDLE_NONE) {
+        review.decision_pending = false;
+        if (review.status == DOCK_REVIEW_WAITING || review.status == DOCK_REVIEW_READY)
+            set_review_status(DOCK_REVIEW_FAILED);
+        else if (review.status == DOCK_REVIEW_SUBMITTING)
+            set_review_status(DOCK_REVIEW_QUEUE_FAILED);
+    }
+    portEXIT_CRITICAL(&state_lock);
+}
+
+dock_voice_delivery_t dock_ble_voice_status(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    dock_voice_delivery_t status = voice.status;
+    portEXIT_CRITICAL(&state_lock);
+    return status;
+}
+
+static void schedule_voice_chunk(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    const bool enqueue = !voice_event_scheduled;
+    voice_event_scheduled = true;
+    portEXIT_CRITICAL(&state_lock);
+    if (enqueue) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &voice_event);
+}
+
+bool dock_ble_begin_voice(const dock_session_row_t *thread, const uint8_t *adpcm)
+{
+    portENTER_CRITICAL(&state_lock);
+    bool accepted = state.ready && voice.status != DOCK_VOICE_SENDING && !review.decision_pending;
+    if (accepted) {
+        voice.status = DOCK_VOICE_SENDING;
+        voice.handle = BLE_HS_CONN_HANDLE_NONE;
+        voice.source_id = thread->source_id;
+        memcpy(voice.id, thread->thread_id, sizeof(voice.id));
+        voice.adpcm = adpcm;
+        voice.size = 0;
+        voice.offset = 0;
+        voice.confirmed = 0;
+        voice.confirmed_at_release = 0;
+        voice.released_at = 0;
+        voice.audio_confirmed_at = 0;
+        voice.end_sent_at = 0;
+        voice.header_parts = 0;
+        voice.action = DOCK_VOICE_MORE;
+        voice.terminal_sent = false;
+        voice.timing_sent = false;
+        voice.fast = false;
+        voice.awaiting_batch = false;
+        voice.stalled_batches = 0;
+        voice.review_allowed = true;
+        set_review_status(DOCK_REVIEW_IDLE);
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (accepted) schedule_voice_chunk();
+    return accepted;
+}
+
+void dock_ble_mark_voice_released(void)
+{
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    if (voice.status == DOCK_VOICE_SENDING && !voice.released_at) {
+        voice.released_at = now;
+        voice.confirmed_at_release = voice.confirmed;
+    }
+    portEXIT_CRITICAL(&state_lock);
+}
+
+void dock_ble_update_voice(size_t size, dock_voice_action_t action)
+{
+    portENTER_CRITICAL(&state_lock);
+    const bool active = voice.status == DOCK_VOICE_SENDING;
+    if (active) {
+        voice.size = size;
+        voice.action = action;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (active) schedule_voice_chunk();
+}
+
+static void finish_voice(dock_voice_delivery_t status)
+{
+    ble_npl_callout_stop(&voice_timeout);
+    ble_npl_callout_stop(&voice_retry);
+    portENTER_CRITICAL(&state_lock);
+    if (voice.status == DOCK_VOICE_SENDING) {
+        voice.adpcm = NULL;
+        voice.status = status;
+    }
+    portEXIT_CRITICAL(&state_lock);
+}
+
+static void expire_voice(struct ble_npl_event *event)
+{
+    finish_voice(DOCK_VOICE_FAILED);
+}
+
+static void retry_voice(struct ble_npl_event *event)
+{
+    schedule_voice_chunk();
+}
+
+static void write_voice_u24(uint8_t *out, size_t value)
+{
+    for (unsigned i = 0; i < 3; ++i) out[i] = value >> (8 * i);
+}
+
+// 音频每批最多六个通知，保留发送缓存直到 Server 确认连续偏移。
+static bool send_voice_batch(size_t size, dock_voice_action_t action)
+{
+    if (voice.awaiting_batch) return false;
+    if (voice.offset > voice.confirmed) return true;
+    enum { MAX_CHUNKS = 6, HEADER = 7 };
+    uint8_t packet[241];
+    const uint16_t mtu = ble_att_mtu(voice.handle);
+    if (mtu < 23) {
+        finish_voice(DOCK_VOICE_FAILED);
+        return false;
+    }
+    size_t capacity = mtu - 3U - HEADER;
+    if (capacity > sizeof(packet) - HEADER) capacity = sizeof(packet) - HEADER;
+    const size_t ready_bytes = size - voice.offset;
+    if (action == DOCK_VOICE_MORE && ready_bytes < capacity * MAX_CHUNKS) {
+        ble_npl_callout_stop(&voice_timeout);
+        return false;
+    }
+
+    memcpy(packet, voice.token, sizeof(voice.token));
+    for (unsigned i = 0; i < MAX_CHUNKS && voice.offset < size; ++i) {
+        size_t chunk = size - voice.offset;
+        if (chunk > capacity) chunk = capacity;
+        write_voice_u24(packet + sizeof(voice.token), voice.offset);
+        memcpy(packet + HEADER, voice.adpcm + voice.offset, chunk);
+        struct os_mbuf *value = ble_hs_mbuf_from_flat(packet, HEADER + chunk);
+        const int rc = value ? ble_gatts_notify_custom(voice.handle, voice_data_handle, value) : BLE_HS_ENOMEM;
+        if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY || rc == BLE_HS_EAGAIN) {
+            if (voice.offset > voice.confirmed) break;
+            if (!ble_npl_callout_is_active(&voice_timeout))
+                ble_npl_callout_reset(&voice_timeout, ble_npl_time_ms_to_ticks32(10000));
+            ble_npl_callout_reset(&voice_retry, ble_npl_time_ms_to_ticks32(20));
+            return false;
+        }
+        if (rc) {
+            finish_voice(DOCK_VOICE_FAILED);
+            return false;
+        }
+        if (voice.offset == voice.confirmed)
+            ble_npl_callout_reset(&voice_timeout, ble_npl_time_ms_to_ticks32(10000));
+        voice.offset += chunk;
+    }
+    return voice.offset > voice.confirmed;
+}
+
+static void send_voice_chunk(struct ble_npl_event *event)
+{
+    portENTER_CRITICAL(&state_lock);
+    voice_event_scheduled = false;
+    const bool active = voice.status == DOCK_VOICE_SENDING;
+    const size_t size = voice.size;
+    const dock_voice_action_t action = voice.action;
+    const int64_t released_at = voice.released_at;
+    const size_t confirmed_at_release = voice.confirmed_at_release;
+    portEXIT_CRITICAL(&state_lock);
+    if (!active) return;
+    if (action == DOCK_VOICE_CANCEL && !voice.header_parts) {
+        finish_voice(DOCK_VOICE_IDLE);
+        return;
+    }
+    if (voice.handle == BLE_HS_CONN_HANDLE_NONE) {
+        voice.handle = dock_sessions_publisher(voice.source_id, voice.id);
+        struct ble_gap_conn_desc conn;
+        bool subscribed = false;
+        for (unsigned i = 0; i < DOCK_BLE_MAX_LINKS; ++i) {
+            if (links[i] == voice.handle && voice_subscribed[i]) {
+                subscribed = true;
+                voice.fast = voice_data_subscribed[i];
+            }
+        }
+        if (!subscribed || ble_gap_conn_find(voice.handle, &conn) || !is_online(&conn)) {
+            finish_voice(DOCK_VOICE_FAILED);
+            return;
+        }
+        esp_fill_random(voice.token, sizeof(voice.token));
+        ble_npl_callout_reset(&voice_timeout, ble_npl_time_ms_to_ticks32(10000));
+    }
+    if (locate_indicating == voice.handle || voice_indicating != BLE_HS_CONN_HANDLE_NONE ||
+        review_indicating == voice.handle) return;
+    if (voice.terminal_sent) {
+        if (action == DOCK_VOICE_CANCEL) finish_voice(DOCK_VOICE_IDLE);
+        return;
+    }
+
+    uint8_t packet[241];
+    size_t length;
+    if (action == DOCK_VOICE_CANCEL) {
+        packet[0] = 7;
+        length = 1;
+        voice.terminal_sent = true;
+    } else if (voice.header_parts == 0) {
+        packet[0] = 1;
+        memcpy(packet + 1, voice.id, sizeof(voice.id));
+        length = 1 + sizeof(voice.id);
+        ++voice.header_parts;
+    } else if (voice.header_parts == 1) {
+        packet[0] = voice.fast ? 9 : 5;
+        memcpy(packet + 1, voice.token, sizeof(voice.token));
+        length = 1 + sizeof(voice.token);
+        ++voice.header_parts;
+    } else if (size == voice.confirmed && action == DOCK_VOICE_COMPLETE) {
+        if (released_at && !voice.timing_sent) {
+            const size_t backlog = size - confirmed_at_release;
+            const uint32_t drain_ms = voice.audio_confirmed_at > released_at
+                ? (voice.audio_confirmed_at - released_at) / 1000 : 0;
+            const uint16_t mtu = ble_att_mtu(voice.handle);
+            packet[0] = 8;
+            for (unsigned i = 0; i < 3; ++i) packet[1 + i] = backlog >> (8 * i);
+            for (unsigned i = 0; i < 4; ++i) packet[4 + i] = drain_ms >> (8 * i);
+            packet[8] = mtu;
+            packet[9] = mtu >> 8;
+            length = 10;
+            voice.timing_sent = true;
+        } else {
+            packet[0] = 6;
+            for (unsigned i = 0; i < 3; ++i) packet[1 + i] = size >> (8 * i);
+            length = 4;
+            voice.end_sent_at = esp_timer_get_time();
+            voice.terminal_sent = true;
+        }
+    } else if (voice.fast) {
+        if (!send_voice_batch(size, action)) return;
+        packet[0] = 10;
+        write_voice_u24(packet + 1, voice.offset);
+        length = 4;
+    } else {
+        const uint16_t mtu = ble_att_mtu(voice.handle);
+        if (mtu < 23) {
+            finish_voice(DOCK_VOICE_FAILED);
+            return;
+        }
+        size_t capacity = mtu - 4U;
+        if (capacity > sizeof(packet) - 1) capacity = sizeof(packet) - 1;
+        size_t chunk = size - voice.offset;
+        if (!chunk || (chunk < capacity && action == DOCK_VOICE_MORE)) {
+            ble_npl_callout_stop(&voice_timeout);
+            return;
+        }
+        if (chunk > capacity) chunk = capacity;
+        packet[0] = 3;
+        memcpy(packet + 1, voice.adpcm + voice.offset, chunk);
+        voice.offset += chunk;
+        length = 1 + chunk;
+    }
+    if (packet[0] != 10) ble_npl_callout_reset(&voice_timeout, ble_npl_time_ms_to_ticks32(10000));
+    struct os_mbuf *value = ble_hs_mbuf_from_flat(packet, length);
+    if (!value) {
+        if (packet[0] == 10) {
+            ble_npl_callout_reset(&voice_retry, ble_npl_time_ms_to_ticks32(20));
+            return;
+        }
+        finish_voice(DOCK_VOICE_FAILED);
+        return;
+    }
+    if (packet[0] == 10) voice.awaiting_batch = true;
+    voice_indicating = voice.handle;
+    // 发送失败和对端确认都由 BLE_GAP_EVENT_NOTIFY_TX 处理。
+    ble_gatts_indicate_custom(voice.handle, voice_value_handle, value);
 }
 
 dock_locate_status_t dock_ble_get_locate_status(void)
@@ -128,12 +560,17 @@ static void send_locate_request(struct ble_npl_event *event)
 
     const uint16_t handle = dock_sessions_publisher(source_id, id);
     struct ble_gap_conn_desc conn;
-    if (handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(handle, &conn) == 0 && is_online(&conn)) {
+    if (handle != BLE_HS_CONN_HANDLE_NONE && voice_indicating != handle && review_indicating != handle &&
+        !(dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle) &&
+        locate_indicating == BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(handle, &conn) == 0 && is_online(&conn)) {
         portENTER_CRITICAL(&state_lock);
         locate.handle = handle;
         portEXIT_CRITICAL(&state_lock);
         struct os_mbuf *packet = ble_hs_mbuf_from_flat(id, sizeof(id));
-        if (packet && ble_gatts_indicate_custom(handle, locate_value_handle, packet) == 0) return;
+        if (packet) {
+            locate_indicating = handle;
+            if (ble_gatts_indicate_custom(handle, locate_value_handle, packet) == 0) return;
+        }
     }
 
     int64_t now = esp_timer_get_time();
@@ -487,13 +924,82 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         handle = event->disconnect.conn.conn_handle;
+        disconnect_review(handle);
+        if (review_indicating == handle) {
+            review_indicating = BLE_HS_CONN_HANDLE_NONE;
+            schedule_review_decision();
+        }
+        if (locate_indicating == handle) locate_indicating = BLE_HS_CONN_HANDLE_NONE;
+        if (voice_indicating == handle) {
+            voice_indicating = BLE_HS_CONN_HANDLE_NONE;
+            if (dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle != handle)
+                schedule_voice_chunk();
+        }
+        if (dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle)
+            finish_voice(DOCK_VOICE_FAILED);
         dock_sessions_disconnect(handle);
         for (unsigned i = 0; i < DOCK_BLE_MAX_LINKS; ++i) {
-            if (links[i] == handle) links[i] = BLE_HS_CONN_HANDLE_NONE;
+            if (links[i] == handle) {
+                links[i] = BLE_HS_CONN_HANDLE_NONE;
+                voice_subscribed[i] = false;
+                voice_data_subscribed[i] = false;
+            }
         }
         if (pairing_handle == handle) clear_pairing();
         ESP_LOGI(TAG, "BLE link closed (%u link(s))", link_count());
         break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if (event->subscribe.attr_handle == voice_value_handle || event->subscribe.attr_handle == voice_data_handle) {
+            for (unsigned i = 0; i < DOCK_BLE_MAX_LINKS; ++i) {
+                if (links[i] != event->subscribe.conn_handle) continue;
+                if (event->subscribe.attr_handle == voice_value_handle)
+                    voice_subscribed[i] = event->subscribe.cur_indicate;
+                else
+                    voice_data_subscribed[i] = event->subscribe.cur_notify;
+            }
+        }
+        return 0;
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        if (!event->notify_tx.indication || !event->notify_tx.status) return 0;
+        handle = event->notify_tx.conn_handle;
+        if (event->notify_tx.attr_handle == locate_value_handle && locate_indicating == handle) {
+            locate_indicating = BLE_HS_CONN_HANDLE_NONE;
+            schedule_review_decision();
+            if (dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle)
+                schedule_voice_chunk();
+        } else if (event->notify_tx.attr_handle == voice_value_handle && voice_indicating == handle) {
+            voice_indicating = BLE_HS_CONN_HANDLE_NONE;
+            schedule_review_decision();
+            if (dock_ble_voice_status() == DOCK_VOICE_SENDING) {
+                const int status = event->notify_tx.status;
+                if (status != BLE_HS_EDONE && voice.handle == handle) {
+                    if (voice.awaiting_batch && !voice.terminal_sent &&
+                        (status == BLE_HS_ENOMEM || status == BLE_HS_EBUSY || status == BLE_HS_EAGAIN)) {
+                        voice.awaiting_batch = false;
+                        ble_npl_callout_reset(&voice_retry, ble_npl_time_ms_to_ticks32(20));
+                    } else {
+                        finish_voice(DOCK_VOICE_FAILED);
+                    }
+                } else {
+                    if (voice.handle == handle && !voice.fast) {
+                        portENTER_CRITICAL(&state_lock);
+                        if (voice.confirmed < voice.offset) {
+                            voice.confirmed = voice.offset;
+                            voice.audio_confirmed_at = esp_timer_get_time();
+                        }
+                        portEXIT_CRITICAL(&state_lock);
+                    }
+                    schedule_voice_chunk();
+                }
+            }
+        } else if (event->notify_tx.attr_handle == voice_review_handle && review_indicating == handle) {
+            review_indicating = BLE_HS_CONN_HANDLE_NONE;
+            if (event->notify_tx.status != BLE_HS_EDONE) disconnect_review(handle);
+            schedule_review_decision();
+            if (dock_ble_voice_status() == DOCK_VOICE_SENDING && voice.handle == handle)
+                schedule_voice_chunk();
+        }
+        return 0;
     case BLE_GAP_EVENT_REPEAT_PAIRING:
         return BLE_GAP_REPEAT_PAIRING_IGNORE;
     case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -534,6 +1040,7 @@ static int access_name(uint16_t conn_handle, uint16_t attr_handle, struct ble_ga
         }
         publish_state();
     }
+    dock_sessions_set_source_name(conn_handle, name);
     return 0;
 }
 
@@ -582,6 +1089,111 @@ static int access_focus(uint16_t conn_handle, uint16_t attr_handle, struct ble_g
     return 0;
 }
 
+static int access_voice(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    struct ble_gap_conn_desc conn;
+    if (ble_gap_conn_find(conn_handle, &conn) || !is_online(&conn)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    uint8_t token[sizeof(voice.token) + 1];
+    uint16_t length = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, token, sizeof(token), &length) ||
+        (length != sizeof(voice.token) && (length != sizeof(token) || token[4] != 1)))
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    portENTER_CRITICAL(&state_lock);
+    const bool committing = voice.status == DOCK_VOICE_SENDING && voice.action == DOCK_VOICE_COMPLETE;
+    const int64_t released_at = voice.released_at;
+    portEXIT_CRITICAL(&state_lock);
+    if (!committing || voice.handle != conn_handle ||
+        !voice.terminal_sent || memcmp(voice.token, token, sizeof(voice.token)))
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    if (length == sizeof(token)) {
+        portENTER_CRITICAL(&state_lock);
+        if (voice.review_allowed) {
+            review.handle = conn_handle;
+            memcpy(review.token, token, sizeof(review.token));
+            review.expected = review.written = 0;
+            set_review_status(review.text ? DOCK_REVIEW_WAITING : DOCK_REVIEW_FAILED);
+        }
+        portEXIT_CRITICAL(&state_lock);
+    }
+    const int64_t now = esp_timer_get_time();
+    ESP_LOGI(TAG, "Voice %02x%02x%02x%02x: end-to-ack=%lld ms, release-to-ack=%lld ms",
+             token[0], token[1], token[2], token[3], (long long)((now - voice.end_sent_at) / 1000),
+             released_at ? (long long)((now - released_at) / 1000) : -1LL);
+    finish_voice(DOCK_VOICE_RECEIVED);
+    return 0;
+}
+
+static int access_voice_data(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    struct ble_gap_conn_desc conn;
+    if (ble_gap_conn_find(conn_handle, &conn) || !is_online(&conn)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    uint8_t packet[7];
+    uint16_t length = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, packet, sizeof(packet), &length) || length != sizeof(packet))
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (dock_ble_voice_status() != DOCK_VOICE_SENDING || voice.handle != conn_handle ||
+        !voice.awaiting_batch || voice.terminal_sent || memcmp(voice.token, packet, sizeof(voice.token)))
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    const size_t confirmed = packet[4] | (size_t)packet[5] << 8 | (size_t)packet[6] << 16;
+    if (confirmed < voice.confirmed || confirmed > voice.offset) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    if (confirmed > voice.confirmed) {
+        portENTER_CRITICAL(&state_lock);
+        voice.confirmed = confirmed;
+        voice.audio_confirmed_at = esp_timer_get_time();
+        portEXIT_CRITICAL(&state_lock);
+        voice.stalled_batches = 0;
+    } else if (++voice.stalled_batches >= 5) {
+        finish_voice(DOCK_VOICE_FAILED);
+        return 0;
+    }
+    voice.offset = confirmed;
+    voice.awaiting_batch = false;
+    schedule_voice_chunk();
+    return 0;
+}
+
+static int access_voice_review(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    struct ble_gap_conn_desc conn;
+    if (ble_gap_conn_find(conn_handle, &conn) || !is_online(&conn)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    uint8_t packet[245];
+    uint16_t length = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, packet, sizeof(packet), &length) || length < 6)
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+
+    int rc = BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    portENTER_CRITICAL(&state_lock);
+    if (review.handle != conn_handle || memcmp(review.token, packet + 1, sizeof(review.token))) goto done;
+    if (review.status == DOCK_REVIEW_WAITING && packet[0] == 1 && length == 7) {
+        const uint16_t expected = packet[5] | (uint16_t)packet[6] << 8;
+        if (expected > 0 && expected <= DOCK_VOICE_REVIEW_BYTES) {
+            review.expected = expected;
+            review.written = 0;
+            rc = 0;
+        }
+    } else if (review.status == DOCK_REVIEW_WAITING && packet[0] == 2 && review.expected &&
+               length - 5 <= review.expected - review.written && !memchr(packet + 5, 0, length - 5)) {
+        memcpy(review.text + review.written, packet + 5, length - 5);
+        review.written += length - 5;
+        if (review.written == review.expected) {
+            review.text[review.written] = '\0';
+            set_review_status(DOCK_REVIEW_READY);
+        }
+        rc = 0;
+    } else if (packet[0] == 3 && length == 6) {
+        if (review.status == DOCK_REVIEW_WAITING && (packet[5] == 1 || packet[5] == 2)) {
+            set_review_status(packet[5] == 1 ? DOCK_REVIEW_FAILED : DOCK_REVIEW_NO_SPEECH);
+            rc = 0;
+        } else if (review.status == DOCK_REVIEW_SUBMITTING && (packet[5] == 3 || packet[5] == 4)) {
+            set_review_status(packet[5] == 3 ? DOCK_REVIEW_QUEUED : DOCK_REVIEW_QUEUE_FAILED);
+            rc = 0;
+        }
+    }
+done:
+    portEXIT_CRITICAL(&state_lock);
+    return rc;
+}
+
 static const struct ble_gatt_svc_def services[] = {
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -620,6 +1232,30 @@ static const struct ble_gatt_svc_def services[] = {
                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN,
                 .min_key_size = 16,
             },
+            {
+                .uuid = &voice_uuid.u,
+                .access_cb = access_voice,
+                .val_handle = &voice_value_handle,
+                .flags = BLE_GATT_CHR_F_INDICATE | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                         BLE_GATT_CHR_F_WRITE_AUTHEN,
+                .min_key_size = 16,
+            },
+            {
+                .uuid = &voice_data_uuid.u,
+                .access_cb = access_voice_data,
+                .val_handle = &voice_data_handle,
+                .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                         BLE_GATT_CHR_F_WRITE_AUTHEN,
+                .min_key_size = 16,
+            },
+            {
+                .uuid = &voice_review_uuid.u,
+                .access_cb = access_voice_review,
+                .val_handle = &voice_review_handle,
+                .flags = BLE_GATT_CHR_F_INDICATE | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                         BLE_GATT_CHR_F_WRITE_AUTHEN,
+                .min_key_size = 16,
+            },
             {0},
         },
     },
@@ -629,6 +1265,11 @@ static const struct ble_gatt_svc_def services[] = {
 static void host_reset(int reason)
 {
     ready = false;
+    finish_voice(DOCK_VOICE_FAILED);
+    disconnect_review(BLE_HS_CONN_HANDLE_NONE);
+    locate_indicating = voice_indicating = review_indicating = BLE_HS_CONN_HANDLE_NONE;
+    memset(voice_subscribed, 0, sizeof(voice_subscribed));
+    memset(voice_data_subscribed, 0, sizeof(voice_data_subscribed));
     dock_sessions_disconnect(BLE_HS_CONN_HANDLE_NONE);
     for (unsigned i = 0; i < DOCK_BLE_MAX_LINKS; ++i) links[i] = BLE_HS_CONN_HANDLE_NONE;
     close_pairing();
@@ -690,6 +1331,8 @@ esp_err_t dock_ble_start(void)
     if (!rc) rc = ble_gatts_count_cfg(services);
     if (!rc) rc = ble_gatts_add_svcs(services);
     if (!rc) rc = ble_npl_callout_init(&pairing_timeout, nimble_port_get_dflt_eventq(), expire_pairing, NULL);
+    if (!rc) rc = ble_npl_callout_init(&voice_timeout, nimble_port_get_dflt_eventq(), expire_voice, NULL);
+    if (!rc) rc = ble_npl_callout_init(&voice_retry, nimble_port_get_dflt_eventq(), retry_voice, NULL);
     if (rc) {
         ESP_LOGE(TAG, "Cannot initialize Bluetooth services: %d", rc);
         nimble_port_deinit();
@@ -700,6 +1343,10 @@ esp_err_t dock_ble_start(void)
     ble_npl_event_init(&forget_event, forget_peer, NULL);
     ble_npl_event_init(&advertise_event, advertise, NULL);
     ble_npl_event_init(&locate_event, send_locate_request, NULL);
+    ble_npl_event_init(&voice_event, send_voice_chunk, NULL);
+    ble_npl_event_init(&review_event, send_review_decision, NULL);
+    if (!review.text) review.text = heap_caps_malloc(DOCK_VOICE_REVIEW_BYTES + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!review.text) ESP_LOGW(TAG, "Could not allocate voice preview storage");
     nimble_port_freertos_init(host_task);
     return ESP_OK;
 }

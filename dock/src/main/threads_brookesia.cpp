@@ -2,6 +2,7 @@
 #include <array>
 #include "bluetooth_view.h"
 #include "dock_ble.h"
+#include "dock_voice.h"
 #include "driver/gpio.h"
 #include "esp_brookesia.hpp"
 #include "esp_heap_caps.h"
@@ -25,7 +26,7 @@ struct Key {
         changed_at = lv_tick_get();
     }
 
-    bool pressed_once()
+    bool update()
     {
         const bool low = gpio_get_level(pin) == 0;
         if (low != sampled) {
@@ -34,7 +35,7 @@ struct Key {
         }
         if (sampled == pressed || lv_tick_elaps(changed_at) < 25) return false;
         pressed = sampled;
-        return pressed;
+        return true;
     }
 };
 
@@ -105,6 +106,7 @@ public:
         }, this, &sessions_status_);
         threads_app_build(threads_view_, sessions_);
         threads_detail_build(&detail_view_, detail_);
+        voice_message_ = nullptr;
         bluetooth_view_build(&bluetooth_view_, bluetooth_);
         enable_swipe_back(sessions_);
         enable_swipe_back(bluetooth_);
@@ -130,6 +132,10 @@ public:
     {
         if (swiping_) return true;
         if (current_ && current_ == bluetooth_ && bluetooth_view_dismiss_forget(&bluetooth_view_)) return true;
+        if (current_ == detail_ && voice_engaged_ && dock_ble_voice_decide(false)) {
+            refresh_voice();
+            return true;
+        }
         if (current_ != home_) {
             show_page(parent_page());
             return true;
@@ -139,6 +145,8 @@ public:
 
     bool pause() override
     {
+        dock_voice_stop(false);
+        dock_ble_voice_leave_review();
         dock_ble_set_reconnect_enabled(false);
         cancel_swipe();
         threads_app_set_visible(threads_view_, false);
@@ -163,6 +171,8 @@ public:
 
     bool close() override
     {
+        dock_voice_stop(false);
+        dock_ble_voice_leave_review();
         dock_ble_set_reconnect_enabled(false);
         cancel_swipe();
         if (sessions_) threads_app_set_visible(threads_view_, false);
@@ -201,17 +211,41 @@ private:
         // 在 LVGL 任务中消抖和切页，避免在 GPIO 回调中操作界面。
         keys_timer_ = lv_timer_create([](lv_timer_t *timer) {
             auto *app = static_cast<ThreadsApp *>(lv_timer_get_user_data(timer));
-            const bool back = app->back_key_.pressed_once();
-            const bool confirm = app->confirm_key_.pressed_once();
+            const bool back = app->back_key_.update() && app->back_key_.pressed;
+            const bool confirm_changed = app->confirm_key_.update();
             if (app->swiping_) return;
             if (back) {
                 app->back();
-            } else if (confirm && app->current_ == app->sessions_) {
+            } else if (confirm_changed && app->current_ == app->detail_) {
+                if (app->confirm_key_.pressed) {
+                    const auto status = dock_ble_voice_review_status();
+                    if (status == DOCK_REVIEW_READY) {
+                        if (app->voice_engaged_ && app->threads_view_->voice_review.status == DOCK_REVIEW_READY)
+                            dock_ble_voice_decide(true);
+                    } else if (status != DOCK_REVIEW_WAITING && status != DOCK_REVIEW_SUBMITTING) {
+                        if (app->threads_view_->snapshot.online && dock_voice_start(&app->detail_target_)) {
+                            app->voice_engaged_ = true;
+                            app->threads_view_->voice_review.revision = UINT32_MAX;
+                        } else if (!app->voice_engaged_) {
+                            app->show_voice_message("Recording unavailable");
+                        }
+                    }
+                } else if (app->voice_engaged_) {
+                    dock_voice_stop(true);
+                }
+            } else if (confirm_changed && app->confirm_key_.pressed && app->current_ == app->sessions_) {
                 const dock_session_row_t *row = threads_app_selected(app->threads_view_);
                 if (!row) return;
-                threads_detail_show(&app->detail_view_, row);
+                app->detail_target_ = *row;
+                app->voice_engaged_ = false;
+                threads_detail_show(&app->detail_view_, row,
+                    dock_sessions_source_name(&app->threads_view_->snapshot, row->source_id));
+                threads_detail_voice_progress(&app->detail_view_, -1);
+                threads_detail_voice_review(&app->detail_view_, nullptr);
+                app->show_voice_message("Hold K3 to record");
                 app->show_page(app->detail_);
             }
+            app->refresh_voice();
         }, 15, this);
     }
 
@@ -246,6 +280,10 @@ private:
     {
         if (swiping_) return;
         if (current_ == bluetooth_ && bluetooth_view_dismiss_forget(&bluetooth_view_)) return;
+        if (current_ == detail_) {
+            dock_voice_stop(false);
+            dock_ble_voice_leave_review();
+        }
 
         swiping_ = true;
         // 动画每帧移动已经绘制好的页面，避免重复绘制列表文字。
@@ -308,6 +346,10 @@ private:
 
     void show_page(lv_obj_t *page)
     {
+        if (current_ == detail_ && page != detail_) {
+            dock_voice_stop(false);
+            dock_ble_voice_leave_review();
+        }
         lv_obj_add_flag(current_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
         current_ = page;
@@ -319,6 +361,39 @@ private:
     {
         bluetooth_view_update(&bluetooth_view_, home_status_);
         threads_app_refresh(threads_view_, sessions_status_);
+        refresh_voice();
+    }
+
+    void show_voice_message(const char *message)
+    {
+        if (voice_message_ == message) return;
+        voice_message_ = message;
+        lv_label_set_text(detail_view_.voice, message);
+    }
+
+    void refresh_voice()
+    {
+        if (detail_ && current_ == detail_ && voice_engaged_) {
+            const int32_t remaining = dock_voice_remaining_ms();
+            const auto status = dock_ble_voice_review_status();
+            threads_detail_voice_progress(&detail_view_, remaining);
+            auto &review = threads_view_->voice_review;
+            if (dock_ble_read_voice_review(&review, review.revision)) {
+                threads_detail_voice_review(&detail_view_, review.status == DOCK_REVIEW_READY ? review.text : nullptr);
+            }
+            const char *message = nullptr;
+            switch (status) {
+            case DOCK_REVIEW_WAITING: message = "Transcribing... K2 Cancel"; break;
+            case DOCK_REVIEW_SUBMITTING: message = "Sending to Codex..."; break;
+            case DOCK_REVIEW_CANCELLED: message = "Cancelled. Hold K3 to record again."; break;
+            case DOCK_REVIEW_NO_SPEECH: message = "No speech detected. Hold K3 to try again."; break;
+            case DOCK_REVIEW_FAILED: message = "Transcription unavailable. Hold K3 to try again."; break;
+            case DOCK_REVIEW_QUEUED: message = "Queued in Codex"; break;
+            case DOCK_REVIEW_QUEUE_FAILED: message = "Codex queue result not confirmed"; break;
+            default: break;
+            }
+            show_voice_message(remaining < 0 && message ? message : dock_voice_message());
+        }
     }
 
     lv_obj_t *home_ = nullptr;
@@ -339,6 +414,9 @@ private:
     Key confirm_key_{GPIO_NUM_18};
     bluetooth_view_t bluetooth_view_{};
     threads_detail_view_t detail_view_{};
+    dock_session_row_t detail_target_{};
+    bool voice_engaged_ = false;
+    const char *voice_message_ = nullptr;
     threads_view_t *threads_view_ = nullptr;
 };
 

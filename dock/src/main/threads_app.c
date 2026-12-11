@@ -1,4 +1,5 @@
 #include "threads_app.h"
+#include "dock_voice.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include <string.h>
@@ -415,20 +416,97 @@ void threads_detail_build(threads_detail_view_t *view, lv_obj_t *page)
     const int width = 480 - 2 * inset;
     lv_obj_t *card = dock_ui_block(page, inset, inset, width, 300, 14, 0x161e2b);
     dock_ui_label(card, 18, 16, "Session details", &lv_font_montserrat_18, DOCK_ACCENT);
-    view->title = dock_ui_label(card, 18, 54, "", &title_font, DOCK_TEXT);
-    lv_obj_set_size(view->title, width - 36, 166);
+    view->server = dock_ui_label(card, 18, 47, "", &lv_font_montserrat_18, DOCK_MUTED);
+    lv_obj_set_width(view->server, width - 36);
+    lv_label_set_long_mode(view->server, LV_LABEL_LONG_MODE_DOTS);
+    view->title = dock_ui_label(card, 18, 81, "", &title_font, DOCK_TEXT);
+    lv_obj_set_size(view->title, width - 36, 139);
     lv_label_set_long_mode(view->title, LV_LABEL_LONG_MODE_DOTS);
     view->status = dock_ui_label(card, 18, 228, "", &lv_font_montserrat_18, DOCK_TEXT);
     view->read_state = dock_ui_label(card, 18, 263, "", &lv_font_montserrat_18, DOCK_MUTED);
+    view->voice = dock_ui_label(page, inset, 352, "", &lv_font_montserrat_18, DOCK_ACCENT);
+    lv_obj_set_width(view->voice, width);
+
+    const int diameter = 104;
+    const uint32_t red = 0xff525e;
+    view->recording = dock_ui_block(page, inset, 340, diameter, diameter, 0, DOCK_BG);
+    lv_obj_add_flag(view->recording, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *ring = lv_arc_create(view->recording);
+    view->recording_ring = ring;
+    lv_obj_remove_style_all(ring);
+    lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(ring, diameter, diameter);
+    lv_arc_set_rotation(ring, 270);
+    lv_arc_set_bg_angles(ring, 0, 360);
+    lv_obj_set_style_arc_width(ring, 5, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(ring, lv_color_hex(0x542631), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(ring, 5, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(ring, lv_color_hex(red), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(ring, true, LV_PART_INDICATOR);
+
+    lv_obj_t *circle = dock_ui_block(view->recording, 11, 11, 82, 82, LV_RADIUS_CIRCLE, 0x27151d);
+    lv_obj_set_style_border_width(circle, 2, 0);
+    lv_obj_set_style_border_opa(circle, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(circle, lv_color_hex(red), 0);
+    dock_ui_block(view->recording, 43, 28, 18, 18, 3, red);
+    view->recording_seconds = dock_ui_label(view->recording, 0, 50, "", &lv_font_montserrat_18, 0xffa1a8);
+    lv_obj_set_width(view->recording_seconds, diameter);
+    lv_obj_set_style_text_align(view->recording_seconds, LV_TEXT_ALIGN_CENTER, 0);
+    view->shown_seconds = UINT32_MAX;
+
+    view->review = dock_ui_block(page, inset, inset, width, 480 - 2 * inset, 14, 0x161e2b);
+    lv_obj_add_flag(view->review, LV_OBJ_FLAG_HIDDEN);
+    dock_ui_label(view->review, 18, 16, "Voice transcription", &lv_font_montserrat_18, DOCK_ACCENT);
+    lv_obj_t *scroll = dock_ui_block(view->review, 18, 54, width - 36, 313, 0, 0x161e2b);
+    lv_obj_add_flag(scroll, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
+    view->review_text = dock_ui_label(scroll, 0, 0, "", &title_font, DOCK_TEXT);
+    lv_obj_set_width(view->review_text, width - 44);
+    lv_label_set_long_mode(view->review_text, LV_LABEL_LONG_MODE_WRAP);
+    dock_ui_label(view->review, 18, 386, "K3 Send     K2 Cancel", &lv_font_montserrat_18, DOCK_ACCENT);
 }
 
-void threads_detail_show(threads_detail_view_t *view, const dock_session_row_t *row)
+void threads_detail_voice_review(threads_detail_view_t *view, const char *text)
+{
+    lv_label_set_text(view->review_text, text ? text : "");
+    lv_obj_set_flag(view->review, LV_OBJ_FLAG_HIDDEN, !text);
+    if (text) lv_obj_scroll_to_y(lv_obj_get_parent(view->review_text), 0, LV_ANIM_OFF);
+}
+
+void threads_detail_voice_progress(threads_detail_view_t *view, int32_t remaining_ms)
+{
+    const bool recording = remaining_ms >= 0;
+    if (recording == lv_obj_has_flag(view->recording, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_set_flag(view->recording, LV_OBJ_FLAG_HIDDEN, !recording);
+        lv_obj_set_pos(view->voice, DOCK_CONTENT_INSET + (recording ? 118 : 0), recording ? 381 : 352);
+        lv_obj_set_width(view->voice, 480 - 2 * DOCK_CONTENT_INSET - (recording ? 118 : 0));
+    }
+    if (!recording) return;
+
+    const unsigned total_ms = DOCK_VOICE_MAX_SECONDS * 1000U;
+    const unsigned elapsed_angle = (total_ms - (unsigned)remaining_ms) * 360U / total_ms;
+    if (lv_arc_get_angle_start(view->recording_ring) != elapsed_angle ||
+        lv_arc_get_angle_end(view->recording_ring) != 360) {
+        lv_arc_set_angles(view->recording_ring, elapsed_angle, 360);
+    }
+    const unsigned seconds = ((unsigned)remaining_ms + 999) / 1000;
+    if (view->shown_seconds != seconds) {
+        lv_label_set_text_fmt(view->recording_seconds, "%us", seconds);
+        view->shown_seconds = seconds;
+    }
+}
+
+void threads_detail_show(threads_detail_view_t *view, const dock_session_row_t *row, const char *server_name)
 {
     const char *status = row->status == THREAD_ACTIVE ? "Working" :
                          row->status == THREAD_ERROR ? "Error" : "Idle";
     const char *read_state = row->read_state == THREAD_UNREAD ? "Unread" :
                              row->read_state == THREAD_READ ? "Read" : "Unknown";
     lv_label_set_text(view->title, row->title);
+    lv_label_set_text_fmt(view->server, "Server: %s", server_name ? server_name : "Unknown");
     lv_label_set_text_fmt(view->status, "Status: %s", status);
     lv_label_set_text_fmt(view->read_state, "Read state: %s", read_state);
 }

@@ -30,7 +30,7 @@ guard CommandLine.arguments.count == 3, validName(CommandLine.arguments[1]),
       let channel = openControlSocket(CommandLine.arguments[2]) else { exit(2) }
 
 signal(SIGPIPE, SIG_IGN)
-func send(_ fields: [String: String]) {
+@Sendable func send(_ fields: [String: String]) {
     if var message = try? JSONEncoder().encode(fields) {
         message.append(0x0a)
         do {
@@ -40,10 +40,37 @@ func send(_ fields: [String: String]) {
         }
     }
 }
+var transcription: Task<Void, Never>?
+var pendingVoice: (token: String, pcm: Data)?
+
+func queueTranscription(token: String, pcm: Data) {
+    let previous = transcription
+    transcription = Task.detached {
+        await previous?.value
+        let result: [String: String]
+        do {
+            let text = try await transcribeDockVoice(pcm)
+            result = ["transcriptToken": token, "transcript": text]
+        } catch {
+            result = ["transcriptToken": token, "transcriptionError": error.localizedDescription]
+        }
+        await MainActor.run { send(result) }
+    }
+}
+
 let connector = DockConnector(name: Data(CommandLine.arguments[1].utf8), onStatus: { status, detail in
     send(["status": status.rawValue, "detail": detail])
 }, onLocate: { id in
     send(["locate": id])
+}, onVoice: { thread, token, pcm, timing in
+    pendingVoice = (token, pcm)
+    var fields = timing
+    fields["voiceThread"] = thread
+    fields["voiceToken"] = token
+    fields["voicePCM"] = pcm.base64EncodedString()
+    send(fields)
+}, onVoiceDecision: { token, confirmed in
+    send(["decisionToken": token, "voiceDecision": confirmed ? "send" : "cancel"])
 })
 
 var received = Data()
@@ -63,6 +90,16 @@ channel.readabilityHandler = { handle in
                     connector.setLocateResult(id: id, result: result)
                 } else if let encoded = update["focus"], let focus = Data(base64Encoded: encoded) {
                     connector.setFocus(focus)
+                } else if let token = update["voiceAck"] {
+                    connector.acknowledgeVoice(token: token, expectsReview: update["transcribe"] == "macos")
+                    if let recording = pendingVoice, recording.token == token {
+                        pendingVoice = nil
+                        if update["transcribe"] == "macos" {
+                            queueTranscription(token: token, pcm: recording.pcm)
+                        }
+                    }
+                } else if let token = update["voiceReview"] {
+                    connector.setVoiceReview(token: token, text: update["reviewText"], status: update["reviewStatus"])
                 }
             }
             received.removeSubrange(...newline)

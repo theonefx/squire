@@ -17,7 +17,9 @@ Squire 是你的 AI Agent 工作助手。它把运行 Agent 的终端会话、�
 
 ## 快速开始
 
-需要 Node.js 24 或更高版本，以及运行在本机的 Codex App Server。从仓库根目录执行以下命令，再打开 `http://127.0.0.1:3000/` 查看会话。
+需要 Node.js 24 或更高版本，以及运行在本机的 Codex App Server。使用 Dock 定位 tmux pane 或同步焦点前，请在运行 tmux 的机器上[开启 `focus-events`](server/README.md#tmux-前置配置)。
+
+从仓库根目录执行以下命令，再打开 `http://127.0.0.1:3000/` 查看会话。
 
 ```sh
 cd server

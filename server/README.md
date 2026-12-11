@@ -14,6 +14,27 @@ npm run dev
 
 在 `server/` 下，`npm run typecheck` 检查类型，`npm run build` 编译到 `dist/`，`npm start` 运行编译后的入口。
 
+## tmux 前置配置
+
+使用 Dock 定位 tmux pane 或同步焦点时，Squire 根据 tmux 客户端的 `focused` 标记判断当前焦点。在运行 tmux 的机器上，将下面一行加入 `~/.tmux.conf`。通过 SSH 使用 tmux 时，在 SSH 远端配置。
+
+```tmux
+set-option -s focus-events on
+```
+
+如果 tmux 已在运行，执行下面的命令应用设置。然后 detach 并重新 attach，让已有终端重新协商焦点事件。使用默认快捷键时，按 `Ctrl+b` 再按 `d` detach，随后运行 `tmux attach`。
+
+```sh
+tmux set-option -s focus-events on
+```
+
+确认设置和客户端状态。切换终端窗口或标签页时，支持焦点事件的终端应让对应客户端的 `focused` 标记随之变化。
+
+```sh
+tmux show-options -s focus-events
+tmux list-clients -F '#{client_tty} #{client_flags}'
+```
+
 ## 自动连接 Squire Dock
 
 Server 在 macOS 上启动时会自动运行本机蓝牙连接器。首次启动或连接器源码更新时，需要 Xcode Command Line Tools 编译 Swift 组件。首次运行请在运行 Server 的 Mac 上允许 `Squire Server Bluetooth` 访问蓝牙。

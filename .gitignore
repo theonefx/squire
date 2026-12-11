@@ -1,0 +1,18 @@
+# macOS、工具缓存和本地日志
+.DS_Store
+.cache/
+*.log
+
+# npm 本地依赖
+node_modules/
+
+# 本地环境变量，保留可提交的示例配置
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+
+# Dock 本地生成的 ESP-IDF 依赖锁文件
+/dock/src/dependencies.lock

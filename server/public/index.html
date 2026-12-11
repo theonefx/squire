@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Squire · Codex 会话</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 76rem; margin: 2rem auto; padding: 0 1rem; }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    #connection { font-size: .875rem; }
+    #connection[data-live] { color: light-dark(#17663a, #82d7a2); }
+    .table { overflow-x: auto; margin-top: 1.25rem; }
+    table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+    th, td { padding: .7rem .5rem; text-align: left; border-bottom: 1px solid color-mix(in srgb, CanvasText 18%, transparent); }
+    th, td:not(:first-child) { white-space: nowrap; }
+    td:first-child { min-width: 12rem; overflow-wrap: anywhere; }
+    [data-unread] td:nth-child(2) { font-weight: 650; color: light-dark(#865100, #ffc675); }
+    time { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Squire · 开启的 Codex 会话 <span id="thread-count"></span></h1>
+    <span id="connection" role="status">正在连接</span>
+  </header>
+  <p id="dock-bluetooth" role="status">Squire Dock 蓝牙状态待同步</p>
+  <div class="table">
+    <table>
+      <thead>
+        <tr><th>会话</th><th>未读</th><th>运行状态</th><th>最后更新</th><th>最近完成</th><th>最近变为已读</th></tr>
+      </thead>
+      <tbody id="threads"></tbody>
+    </table>
+  </div>
+  <p id="empty" hidden>暂无开启的会话</p>
+  <script type="module">
+    const threads = new Map();
+    const tbody = document.querySelector("#threads");
+    const empty = document.querySelector("#empty");
+    const count = document.querySelector("#thread-count");
+    const connection = document.querySelector("#connection");
+    const dockBluetooth = document.querySelector("#dock-bluetooth");
+    const bluetoothLabels = {
+      starting: "正在启动蓝牙连接器",
+      scanning: "等待广播，请在设备上点 Pair a device",
+      connecting: "正在连接，首次配对时请在 Mac 上输入配对码",
+      connected: "已连接",
+      unauthorized: "请在 macOS 中允许蓝牙访问",
+      poweredOff: "Mac 蓝牙已关闭",
+      unavailable: "蓝牙连接器不可用",
+      disabled: "蓝牙连接已停用",
+    };
+    const statusLabels = { notLoaded: "未加载", idle: "空闲", active: "活动中", systemError: "系统错误" };
+    const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium" });
+
+    function addTime(row, timestamp) {
+      const cell = row.insertCell();
+      if (timestamp === null) {
+        cell.textContent = "—";
+        return;
+      }
+      const time = document.createElement("time");
+      time.dateTime = new Date(timestamp).toISOString();
+      time.textContent = dateFormat.format(timestamp);
+      cell.append(time);
+    }
+
+    function render() {
+      const rows = document.createDocumentFragment();
+      const sorted = [...threads.values()]
+        .filter((thread) => thread.status !== null && thread.status !== "notLoaded")
+        .sort((a, b) => Number(b.hasUnread === true) - Number(a.hasUnread === true) ||
+          (b.updatedAt ?? -1) - (a.updatedAt ?? -1));
+      for (const thread of sorted) {
+        const row = document.createElement("tr");
+        row.toggleAttribute("data-unread", thread.hasUnread === true);
+        const name = row.insertCell();
+        name.textContent = thread.threadName ?? thread.threadId;
+        if (thread.threadName) name.title = thread.threadId;
+        row.insertCell().textContent = thread.hasUnread === true ? "有未读" : thread.hasUnread === false ? "无未读" : "未知";
+        row.insertCell().textContent = statusLabels[thread.status] ?? "未知";
+        addTime(row, thread.updatedAt);
+        addTime(row, thread.lastTurnCompletedAt);
+        addTime(row, thread.lastReadAt);
+        rows.append(row);
+      }
+      tbody.replaceChildren(rows);
+      count.textContent = `(${sorted.length})`;
+      empty.hidden = sorted.length > 0;
+    }
+
+    const events = new EventSource("/threads/events");
+    events.addEventListener("dock-bluetooth", (event) => {
+      const { status, deviceName } = JSON.parse(event.data);
+      dockBluetooth.textContent = `Squire Dock · ${bluetoothLabels[status] ?? "状态未知"} · ${deviceName}`;
+    });
+    events.addEventListener("threads-snapshot", (event) => {
+      threads.clear();
+      for (const thread of JSON.parse(event.data)) threads.set(thread.threadId, thread);
+      render();
+      connection.textContent = "实时更新中";
+      connection.setAttribute("data-live", "");
+    });
+    events.addEventListener("thread-updated", (event) => {
+      const thread = JSON.parse(event.data);
+      threads.set(thread.threadId, thread);
+      render();
+    });
+    events.onerror = () => {
+      dockBluetooth.textContent = "Squire Dock 蓝牙状态待同步";
+      connection.textContent = "连接中断，正在重连";
+      connection.removeAttribute("data-live");
+    };
+  </script>
+</body>
+</html>
